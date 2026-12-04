@@ -1,4 +1,5 @@
 #include "overlay.h"
+#include "cover_panel.h"
 #include "frame.h"
 #include "loadscreen.h"
 #include "sampler.h"
@@ -38,7 +39,8 @@ namespace
 	std::optional<std::filesystem::path> attemptedCoverPath;
 	HBITMAP           coverBitmap = nullptr;
 	RECT              coverRect{};
-	RECT              coverStatus{};
+	CoverPanel::Geometry coverLayout;
+	CoverPanel::Renderer coverPanel;
 	bool              coverLogged = false;
 	RECT              gameRect{};
 	HFONT             headFont = nullptr;
@@ -260,7 +262,7 @@ namespace
 		const double looseDone = std::max(scan, Startup::CountProgress(files, Status::last.files));
 		UpdateEstimate(t, pluginAt, pluginDone, looseDone);
 		if (const auto forecast = Startup::Total(t, splashEstimate, gameEstimate)) {
-			d += std::format(" / ~{:.0f} с", *forecast);
+			d += std::format(" / ≈{:.0f} с", *forecast);
 		}
 		const bool loading = Status::dataThread != 0;
 		const bool setup = loading && t - pluginAt >= 2.0;
@@ -992,8 +994,7 @@ namespace
 			BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, r.left, r.top, SRCCOPY);
 			SelectObject(mem, old);
 			DeleteDC(mem);
-			Fill(dc, coverStatus, RGB(18, 18, 20));
-			DrawStatus(dc, coverStatus, false);
+			coverPanel.Draw(dc, coverLayout, settings, head, detail, Progress(false));
 		}
 		EndPaint(gameCover, &ps);
 	}
@@ -1010,7 +1011,8 @@ namespace
 			coverBitmap = nullptr;
 		}
 		coverRect = {};
-		coverStatus = {};
+		coverLayout = {};
+		coverPanel.Reset();
 	}
 
 	bool UpdateCover(bool a_changed)
@@ -1029,12 +1031,10 @@ namespace
 		OffsetRect(&rc, origin.x, origin.y);
 		const bool moved = !EqualRect(&rc, &coverRect);
 		if (!ResizeCover(rc)) return false;
-		const auto size = BoxSize();
-		const auto at = Frame::Place({ rc.right - rc.left, rc.bottom - rc.top }, size, Where());
-		const RECT box{ at.x, at.y, at.x + size.cx, at.y + size.cy };
-		const bool layout = !EqualRect(&box, &coverStatus);
-		const auto previous = coverStatus;
-		coverStatus = box;
+		const auto nextLayout = CoverPanel::Layout({ rc.right - rc.left, rc.bottom - rc.top }, settings);
+		const bool layout = !EqualRect(&nextLayout.bounds, &coverLayout.bounds);
+		const auto previous = coverLayout.bounds;
+		coverLayout = nextLayout;
 		if (moved || !IsWindowVisible(gameCover)) {
 			coverRect = rc;
 			if (!SetWindowPos(gameCover, nullptr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
@@ -1049,7 +1049,7 @@ namespace
 			}
 		} else if (a_changed || layout) {
 			if (layout) InvalidateRect(gameCover, &previous, FALSE);
-			InvalidateRect(gameCover, &coverStatus, FALSE);
+			InvalidateRect(gameCover, &coverLayout.bounds, FALSE);
 		}
 		return true;
 	}

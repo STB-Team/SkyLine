@@ -17,6 +17,8 @@ and is removed before the normal menu is shown. Exclusive fullscreen is not supp
 The cover can load the actual STB main-menu DDS artwork from the virtual Data
 directory, switching to the wide artwork for the same 21:9 aspect range as STB.
 It preserves proportions by cropping from the center.
+The full-window cover uses a viewport-scaled, frameless status panel: header and
+subdued timing above the progress track, current stage and file details below.
 
 ## Settings
 Settings are in `SKSE/Plugins/SkyLine.ini`. Keys set in `SKSE/Plugins/SkyLine_Custom.ini` will override it.
