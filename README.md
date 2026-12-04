@@ -10,6 +10,10 @@ STB adaptation of SkyLine for Skyrim SE 1.5.97: Russian startup status, a live
 estimate based on the previous comparable stages and the time spent so far, and
 optional synchronization with STB's first main-menu presentation via
 `STB_GetStartupMenuState`. Without that export, normal MainMenu detection is used.
+With `bGameSplash=1`, the same image covers the windowed/borderless game
+from window creation until the menu is ready, without waiting for DirectX.
+The cover belongs to the game window, does not take focus or intercept input,
+and is removed before the normal menu is shown. Exclusive fullscreen is not supported.
 
 ## Settings
 Settings are in `SKSE/Plugins/SkyLine.ini`. Keys set in `SKSE/Plugins/SkyLine_Custom.ini` will override it.
@@ -18,6 +22,7 @@ Settings are in `SKSE/Plugins/SkyLine.ini`. Keys set in `SKSE/Plugins/SkyLine_Cu
 |---|---|
 | `bEnabled` | turns the plugin on or off |
 | `bSplash` | 0 skips the splash window |
+| `bGameSplash` | 1 keeps the splash image over the windowed game during startup |
 | `iSplashWidth` | splash window width |
 | `sSplashImage` | path to a custom splash picture or a folder to pick from randomly |
 | `bBarOnly` | 1 shows only the progress bar |

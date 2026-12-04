@@ -28,6 +28,14 @@ namespace
 	const std::uint32_t* picturePixels = nullptr;  // premultiplied, owned by picture
 	bool                 pictureAlpha = false;     // has transparent pixels, the splash is a layered window then
 	HWND              game = nullptr;
+	HWND              gameCover = nullptr;
+	HWINEVENTHOOK     showHook = nullptr;
+	std::vector<std::uint32_t> sourcePixels;
+	UINT              sourceWidth = 0, sourceHeight = 0;
+	HBITMAP           coverBitmap = nullptr;
+	RECT              coverRect{};
+	RECT              coverStatus{};
+	bool              coverLogged = false;
 	RECT              gameRect{};
 	HFONT             headFont = nullptr;
 	HFONT             detailFont = nullptr;
@@ -583,28 +591,39 @@ namespace
 		return false;
 	}
 
-	// The splash image, else the launcher's, centre-cropped to between 3:1 and 4:3, scaled to fit a_limit with a box
-	// filter since Wine's WIC scaler is nearest neighbour only.
-	HBITMAP LoadPicture(const std::filesystem::path& a_path, SIZE a_limit, SIZE& a_size)
+	// Один декодированный оригинал для маленькой заставки и полноразмерной картинки.
+	void LoadSource()
 	{
-		UINT                       w = 0, h = 0;
-		std::vector<std::uint32_t> src;
-		std::string                name = SKSE::stl::utf16_to_utf8(a_path.filename().wstring()).value_or("?");
-		if (!a_path.empty()) {
-			if (const auto hr = DecodeFile(a_path, src, w, h); FAILED(hr)) {
-				logger::warn("Splash image {} not loaded ({:08X})", name, static_cast<std::uint32_t>(hr));
-				src.clear();
+		const auto& path = settings.splashImage;
+		if (!path.empty()) {
+			if (const auto hr = DecodeFile(path, sourcePixels, sourceWidth, sourceHeight); FAILED(hr)) {
+				logger::warn("Splash image {} not loaded ({:08X})", SKSE::stl::utf16_to_utf8(path.filename().wstring()).value_or("?"),
+					static_cast<std::uint32_t>(hr));
+				sourcePixels.clear();
 			}
 		}
+		if (sourcePixels.empty()) {
+			if (DecodeLauncher(sourcePixels, sourceWidth, sourceHeight)) {
+				for (auto& p : sourcePixels) {
+					p |= 0xFF000000;
+				}
+			} else {
+				sourcePixels.clear();
+			}
+		}
+		if (!sourcePixels.empty()) {
+			logger::info("Startup art decoded ({}x{})", sourceWidth, sourceHeight);
+		}
+	}
+
+	// Масштабируем маленькую заставку отдельно; оригинал не затемняем.
+	HBITMAP LoadPicture(SIZE a_limit, SIZE& a_size)
+	{
+		const auto& src = sourcePixels;
+		const auto w = sourceWidth, h = sourceHeight;
 		if (src.empty()) {
-			if (!DecodeLauncher(src, w, h)) {
-				logger::warn("No launcher image found, showing the icon");
-				return nullptr;
-			}
-			name = "launcher image";
-			for (auto& p : src) {
-				p |= 0xFF000000;  // GetDIBits leaves the alpha byte undefined
-			}
+			logger::warn("No splash image found, showing the icon");
+			return nullptr;
 		}
 
 		// The source rectangle: full width unless wider than 3:1, full height unless taller than 4:3.
@@ -649,7 +668,7 @@ namespace
 		}
 		a_size = { cx, cy };
 		picturePixels = out;
-		logger::info("Splash image {} ({}x{}) shown at {}x{}{}", name, w, h, cx, cy, pictureAlpha ? ", see-through" : "");
+		logger::info("Splash image ({}x{}) shown at {}x{}{}", w, h, cx, cy, pictureAlpha ? ", see-through" : "");
 		return bmp;
 	}
 
@@ -891,6 +910,132 @@ namespace
 		DeleteDC(mem);
 		DeleteObject(bmp);
 	}
+	// Окно принадлежит игре, но рисуется своим потоком. Фон пересчитывается только при изменении размера.
+	bool ResizeCover(const RECT& a_rect)
+	{
+		const int cx = a_rect.right - a_rect.left, cy = a_rect.bottom - a_rect.top;
+		if (cx <= 0 || cy <= 0 || sourcePixels.empty()) {
+			return false;
+		}
+		if (coverBitmap && cx == coverRect.right - coverRect.left && cy == coverRect.bottom - coverRect.top) {
+			return true;
+		}
+		const auto dc = GetDC(nullptr);
+		const auto mem = CreateCompatibleDC(dc);
+		const auto bmp = CreateCompatibleBitmap(dc, cx, cy);
+		ReleaseDC(nullptr, dc);
+		if (!mem || !bmp) {
+			if (mem) DeleteDC(mem);
+			if (bmp) DeleteObject(bmp);
+			return false;
+		}
+		const auto old = SelectObject(mem, bmp);
+		// Center crop (cover), без растягивания пропорций на ультрашироких экранах.
+		const int sw = std::max(1, static_cast<int>(std::min<std::int64_t>(sourceWidth, std::int64_t(sourceHeight) * cx / cy)));
+		const int sh = std::max(1, static_cast<int>(std::min<std::int64_t>(sourceHeight, std::int64_t(sourceWidth) * cy / cx)));
+		BITMAPINFO bi{};
+		bi.bmiHeader = { sizeof(bi.bmiHeader), static_cast<LONG>(sourceWidth), -static_cast<LONG>(sourceHeight), 1, 32, BI_RGB };
+		SetStretchBltMode(mem, HALFTONE);
+		SetBrushOrgEx(mem, 0, 0, nullptr);
+		const auto result = StretchDIBits(mem, 0, 0, cx, cy, (sourceWidth - sw) / 2, (sourceHeight - sh) / 2,
+			sw, sh, sourcePixels.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+		SelectObject(mem, old);
+		DeleteDC(mem);
+		if (!result || result == GDI_ERROR) {
+			DeleteObject(bmp);
+			return false;
+		}
+		if (coverBitmap) DeleteObject(coverBitmap);
+		coverBitmap = bmp;
+		return true;
+	}
+
+	void PaintCover()
+	{
+		PAINTSTRUCT ps{};
+		const auto dc = BeginPaint(gameCover, &ps);
+		if (coverBitmap) {
+			const auto mem = CreateCompatibleDC(dc);
+			const auto old = SelectObject(mem, coverBitmap);
+			const auto& r = ps.rcPaint;
+			BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, r.left, r.top, SRCCOPY);
+			SelectObject(mem, old);
+			DeleteDC(mem);
+			Fill(dc, coverStatus, RGB(18, 18, 20));
+			DrawStatus(dc, coverStatus, false);
+		}
+		EndPaint(gameCover, &ps);
+	}
+
+	void DestroyCover()
+	{
+		if (gameCover) {
+			DestroyWindow(gameCover);
+			gameCover = nullptr;
+			logger::info("[{:6.1f} s] Game splash removed", Status::Uptime());
+		}
+		if (coverBitmap) {
+			DeleteObject(coverBitmap);
+			coverBitmap = nullptr;
+		}
+		coverRect = {};
+		coverStatus = {};
+	}
+
+	bool UpdateCover(bool a_changed)
+	{
+		if (!IsWindow(gameCover)) return false;
+		if (IsIconic(game) || !IsWindowVisible(game)) {
+			ShowWindow(gameCover, SW_HIDE);
+			return true;
+		}
+		RECT rc{};
+		if (!GetClientRect(game, &rc) || rc.right <= 0 || rc.bottom <= 0) {
+			return true;
+		}
+		POINT origin{};
+		if (!ClientToScreen(game, &origin)) return true;
+		OffsetRect(&rc, origin.x, origin.y);
+		const bool moved = !EqualRect(&rc, &coverRect);
+		if (!ResizeCover(rc)) return false;
+		const auto size = BoxSize();
+		const auto at = Frame::Place({ rc.right - rc.left, rc.bottom - rc.top }, size, Where());
+		const RECT box{ at.x, at.y, at.x + size.cx, at.y + size.cy };
+		const bool layout = !EqualRect(&box, &coverStatus);
+		const auto previous = coverStatus;
+		coverStatus = box;
+		if (moved || !IsWindowVisible(gameCover)) {
+			coverRect = rc;
+			if (!SetWindowPos(gameCover, nullptr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+					SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_SHOWWINDOW)) {
+				return false;
+			}
+			InvalidateRect(gameCover, nullptr, FALSE);
+			UpdateWindow(gameCover);
+			if (!coverLogged) {
+				coverLogged = true;
+				logger::info("[{:6.1f} s] Game splash shown ({}x{})", Status::Uptime(), rc.right - rc.left, rc.bottom - rc.top);
+			}
+		} else if (a_changed || layout) {
+			if (layout) InvalidateRect(gameCover, &previous, FALSE);
+			InvalidateRect(gameCover, &coverStatus, FALSE);
+		}
+		return true;
+	}
+
+	bool CreateCover()
+	{
+		if (!settings.gameSplash || sourcePixels.empty() || GetModuleHandleW(L"winewayland.drv")) return false;
+		// Не topmost: Alt+Tab и чужие приложения остаются штатными. Layered + transparent пропускает мышь.
+		gameCover = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+			ClassName, L"SkyLine", WS_POPUP, 0, 0, 0, 0, game, nullptr, GetModuleHandleW(nullptr), nullptr);
+		if (!gameCover || !SetLayeredWindowAttributes(gameCover, 0, 255, LWA_ALPHA) || !UpdateCover(true)) {
+			logger::warn("Game splash unavailable, using normal startup status");
+			DestroyCover();
+			return false;
+		}
+		return true;
+	}
 
 	void Paint(HWND a_hwnd)
 	{
@@ -946,6 +1091,10 @@ namespace
 			}
 			break;
 		case WM_PAINT:
+			if (a_hwnd == gameCover) {
+				PaintCover();
+				return 0;
+			}
 			if (a_hwnd == window || a_hwnd == splash) {
 				Paint(a_hwnd);
 				return 0;
@@ -1174,7 +1323,7 @@ namespace
 				auto& s = *reinterpret_cast<Search*>(a_lp);
 				DWORD pid = 0;
 				GetWindowThreadProcessId(a_hwnd, &pid);
-				if (pid != s.pid || a_hwnd == window || a_hwnd == splash || !IsWindowVisible(a_hwnd)) {
+				if (pid != s.pid || a_hwnd == window || a_hwnd == splash || a_hwnd == gameCover || !IsWindowVisible(a_hwnd)) {
 					return TRUE;
 				}
 				RECT r{};
@@ -1322,6 +1471,70 @@ namespace
 		}
 	}
 
+	void AttachGameWindow()
+	{
+		if (game || closing) return;
+		static bool foreignLogged = false;
+		std::string foreign;
+		const auto g = FindGameWindow(splash || !foreignLogged ? &foreign : nullptr);
+		if (!foreign.empty() && !foreignLogged) {
+			foreignLogged = true;
+			logger::info("[{:6.1f} s] Not the game window: {}", Status::Uptime(), foreign);
+		}
+		if (splash && !g && !foreign.empty()) {
+			DestroySplash();
+			logger::info("[{:6.1f} s] Another splash is up ({}), splash closed", Status::Uptime(), foreign);
+		}
+		if (!g) return;
+		game = g;
+		GetWindowRect(game, &gameRect);
+		logger::info("[{:6.1f} s] Game window found ({}x{})", Status::Uptime(), gameRect.right - gameRect.left,
+			gameRect.bottom - gameRect.top);
+		if (!windowAt) {
+			splashFrom = Progress(true);
+			windowAt = Status::Uptime();
+			splashEstimate.Close(windowAt);
+			gameEstimate.entered[0] = windowAt;
+			scanFiles = Status::looseFiles;
+		}
+		// Дренируем уже доставленную деактивацию заставки до связывания очередей окон.
+		if (splash && splashFocused && GetActiveWindow() == splash && GetForegroundWindow() != splash) {
+			const double until = Status::Uptime() + 0.5;
+			MSG m;
+			bool quit = false;
+			while (splash && GetActiveWindow() == splash && Status::Uptime() < until && !quit) {
+				while (PeekMessageW(&m, nullptr, 0, WM_TIMER - 1, PM_REMOVE) || PeekMessageW(&m, nullptr, WM_TIMER + 1, 0xFFFFFFFF, PM_REMOVE)) {
+					if (m.message == WM_QUIT) {
+						PostQuitMessage(static_cast<int>(m.wParam));
+						quit = true;
+						break;
+					}
+					DispatchMessageW(&m);
+				}
+				MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
+			}
+			logger::info("[{:6.1f} s] Splash deactivation was still queued, {}", Status::Uptime(),
+				splash && GetActiveWindow() == splash ? "still active after 0.5 s" : "handled");
+		}
+		if (splash && !splashFocused && GetActiveWindow() == splash && GetForegroundWindow() != splash) {
+			DestroySplash();
+			logger::info("[{:6.1f} s] Splash closed early, it was active but never in front", Status::Uptime());
+		}
+		ComposeText();
+		if (CreateCover()) {
+			DestroySplash();
+		} else {
+			CreateOverlay(game);
+		}
+	}
+
+	void CALLBACK OnWindowShow(HWINEVENTHOOK, DWORD, HWND a_hwnd, LONG a_object, LONG a_child, DWORD, DWORD)
+	{
+		if (!game && a_hwnd && a_hwnd != splash && a_object == OBJID_WINDOW && a_child == CHILDID_SELF) {
+			AttachGameWindow();
+		}
+	}
+
 	void Tick()
 	{
 		if (idle) {
@@ -1413,7 +1626,13 @@ namespace
 				spdlog::default_logger()->flush();
 			}
 		} else if (Status::Uptime() - readyAt > settings.lingerSeconds) {
+			DestroyCover();
 			DestroySplash();
+			if (showHook) {
+				UnhookWinEvent(showHook);
+				showHook = nullptr;
+			}
+			std::vector<std::uint32_t>().swap(sourcePixels);
 			if (window) {
 				DestroyWindow(window);
 				window = nullptr;
@@ -1430,63 +1649,13 @@ namespace
 			return;
 		}
 
-		if (!game) {
-			static bool foreignLogged = false;
-			std::string foreign;
-			const auto  g = FindGameWindow(splash || !foreignLogged ? &foreign : nullptr);
-			if (!foreign.empty()) {
-				if (!foreignLogged) {
-					foreignLogged = true;
-					logger::info("[{:6.1f} s] Not the game window: {}", Status::Uptime(), foreign);
-				}
-				// Another plugin's splash came up after ours, so ours gives way as it would have at the start.
-				if (splash && !g) {
-					DestroySplash();
-					logger::info("[{:6.1f} s] Another splash is up ({}), splash closed", Status::Uptime(), foreign);
-				}
-			}
-			if (g) {
-				game = g;
-				GetWindowRect(game, &gameRect);
-				logger::info("[{:6.1f} s] Game window found ({}x{})", Status::Uptime(), gameRect.right - gameRect.left,
-					gameRect.bottom - gameRect.top);
-				if (!windowAt) {
-					splashFrom = Progress(true);
-					windowAt = Status::Uptime();
-					splashEstimate.Close(windowAt);
-					gameEstimate.entered[0] = windowAt;
-					scanFiles = Status::looseFiles;
-				}
-				// When the game took the foreground while this thread wasn't taking messages, the splash's deactivation is still queued and it looks active.
-				// Closing or keeping it in that state left the game inactive behind a black main menu, so the queue is handled first, timers left out since they would run this tick again.
-				if (splash && splashFocused && GetActiveWindow() == splash && GetForegroundWindow() != splash) {
-					const double until = Status::Uptime() + 0.5;
-					MSG          m;
-					bool         quit = false;
-					while (splash && GetActiveWindow() == splash && Status::Uptime() < until && !quit) {
-						while (PeekMessageW(&m, nullptr, 0, WM_TIMER - 1, PM_REMOVE) || PeekMessageW(&m, nullptr, WM_TIMER + 1, 0xFFFFFFFF, PM_REMOVE)) {
-							if (m.message == WM_QUIT) {
-								PostQuitMessage(static_cast<int>(m.wParam));
-								quit = true;
-								break;
-							}
-							DispatchMessageW(&m);
-						}
-						MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
-					}
-					logger::info("[{:6.1f} s] Splash deactivation was still queued, {}", Status::Uptime(),
-						splash && GetActiveWindow() == splash ? "still active after 0.5 s" : "handled");
-				}
-				// A splash shown behind another app never had focus but is active on this thread, and the child window's input link would make it the active window the game sets its keyboard up with.
-				if (splash && !splashFocused && GetActiveWindow() == splash && GetForegroundWindow() != splash) {
-					DestroySplash();
-					logger::info("[{:6.1f} s] Splash closed early, it was active but never in front", Status::Uptime());
-				}
-
-				CreateOverlay(game);
-			}
-		} else if (!IsWindow(game)) {
+		if (game && !IsWindow(game)) {
+			DestroyCover();
+			window = nullptr;
 			game = nullptr;
+		}
+		if (!game) {
+			AttachGameWindow();
 		}
 		// The splash stays until its bar has filled up.
 		if (splash && windowAt && Status::Uptime() - windowAt > FinishSeconds) {
@@ -1503,6 +1672,13 @@ namespace
 		const bool    changed = head != oldHead || detail != oldDetail || splashProgress != drawnSplash || gameProgress != drawnGame;
 		drawnSplash = splashProgress;
 		drawnGame = gameProgress;
+		if (gameCover) {
+			if (UpdateCover(changed)) {
+				return;  // DirectX и его хуки не нужны, пока заставка закрывает окно.
+			}
+			DestroyCover();
+			CreateOverlay(game);
+		}
 		RECT now{};
 		if (game) {
 			GetClientRect(game, &now);
@@ -1617,18 +1793,24 @@ namespace
 			logger::warn("Wine's Wayland driver is in use and the game window can't be hooked, no splash");
 			showSplash = false;
 		}
-		if (showSplash) {
-			// The splash image replaces the logo. Loaded after the text, which sets the height of its darkened bottom.
+		if (showSplash || settings.gameSplash) {
 			const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+			LoadSource();
+			if (com) CoUninitialize();
+		}
+		if (showSplash) {
 			const auto limit = SplashLimit();
-			picture = LoadPicture(settings.splashImage, { limit.cx - 2, limit.cy - 2 }, pictureSize);
-			if (com) {
-				CoUninitialize();
-			}
+			picture = LoadPicture({ limit.cx - 2, limit.cy - 2 }, pictureSize);
 			CreateSplash();
-			if (waylandDriver) {
-				hookedSplash = splash;
-			}
+			if (waylandDriver) hookedSplash = splash;
+		}
+		if (settings.gameSplash && !sourcePixels.empty() && !waylandDriver) {
+			// Событие видимости вместо ожидания очередного 100-мс тика; тик остается fallback.
+			showHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, OnWindowShow,
+				GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNTHREAD);
+			AttachGameWindow();
+		} else {
+			std::vector<std::uint32_t>().swap(sourcePixels);
 		}
 		// With a timer proc, so ticks go on inside any modal loop of the thread.
 		timer = SetTimer(nullptr, 0, TickMs, [](HWND, UINT, UINT_PTR, DWORD) { Tick(); });
@@ -1637,6 +1819,8 @@ namespace
 		while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
 			DispatchMessageW(&msg);
 		}
+		if (showHook) UnhookWinEvent(showHook);
+		DestroyCover();
 		DeleteObject(headFont);
 		DeleteObject(detailFont);
 		if (logo) {

@@ -683,6 +683,7 @@ namespace
 		s.dpiScaling = get(L"bDpiScaling", 1) != 0;
 		s.loadingScreens = get(L"bLoadingScreens", 0) != 0;
 		s.splash = get(L"bSplash", 1) != 0;
+		s.gameSplash = get(L"bGameSplash", 0) != 0;
 		s.splashWidth = std::clamp(get(L"iSplashWidth", s.splashWidth), 240, 8192);
 		s.barHeight = std::clamp(get(L"iBarHeight", s.barHeight), 1, 64);
 		s.barLength = get(L"iBarLength", s.barLength) <= 0 ? 0 : std::clamp(get(L"iBarLength", s.barLength), 50, 8192);

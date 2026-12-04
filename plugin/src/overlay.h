@@ -18,6 +18,7 @@ namespace Overlay
 		bool     showDetail = true;  // the second line (times, counts, file names)
 		bool     splash = true;      // the splash window before the game window exists
 		int      splashWidth = 480;  // px at 96 dpi
+		bool     gameSplash = false;  // cover the windowed game with the splash image until startup is ready
 		COLORREF textColor = RGB(236, 236, 236);  // the detail line is drawn a little dimmer
 		bool     textShadow = true;  // the drop shadow on the splash text and the glow around the text over frames
 		bool     dpiScaling = true;  // false takes the "px at 96 dpi" sizes as physical pixels
