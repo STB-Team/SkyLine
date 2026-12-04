@@ -19,6 +19,9 @@ directory, switching to the wide artwork for the same 21:9 aspect range as STB.
 It preserves proportions by cropping from the center.
 The full-window cover uses a viewport-scaled, frameless status panel: header and
 subdued timing above the progress track, current stage and file details below.
+For Community Shaders 2.0.x, the startup cover reveals the native shader-cache
+status area while compilation is detected. Blocking shader waits pause the
+ordinary startup clock, and cold compilation runs do not replace ETA history.
 
 ## Settings
 Settings are in `SKSE/Plugins/SkyLine.ini`. Keys set in `SKSE/Plugins/SkyLine_Custom.ini` will override it.

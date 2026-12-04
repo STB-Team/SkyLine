@@ -4,6 +4,7 @@
 #include "loadscreen.h"
 #include "sampler.h"
 #include "startup_estimate.h"
+#include "shader_log.h"
 #include "startup_art.h"
 #include "state.h"
 
@@ -41,6 +42,7 @@ namespace
 	RECT              coverRect{};
 	CoverPanel::Geometry coverLayout;
 	CoverPanel::Renderer coverPanel;
+	bool              nativeShaderArea = false;
 	bool              coverLogged = false;
 	RECT              gameRect{};
 	HFONT             headFont = nullptr;
@@ -54,6 +56,8 @@ namespace
 	bool              waitingForStbMenu = false;
 	double            readyAt = 0;
 	double            windowAt = 0;  // when the game window appeared, the splash bar ends there and the game bar starts
+	Startup::ShaderStartup shaderStartup;
+	Startup::ShaderLog shaderLog;
 
 	// Заставка: плагины SKSE, запуск движка, сканирование файлов вне архивов.
 	Startup::Estimate<3> splashEstimate;
@@ -224,15 +228,21 @@ namespace
 	void ComposeText()
 	{
 		const double t = closing ? readyAt : Status::Uptime();
-		std::string  d = std::format("{:.0f} с", t);
+		const double normalTime = shaderStartup.Elapsed(t);
+		std::string d = std::format("{:.0f} с", normalTime);
 		if (closing) {
 			if (startupTimedOut) {
 				head = waitingForStbMenu ? L"Истекло время ожидания меню STB" : L"Истекло время ожидания главного меню";
 			} else {
-				head = Wide(std::format("Запуск завершён за {:.1f} с", readyAt));
+				head = Wide(std::format("Запуск завершён за {:.1f} с", normalTime));
 			}
 			detail = Wide(d);
 			return;
+		}
+		if (shaderStartup.Waiting()) {
+			head = L"Компиляция шейдеров";
+			detail = Wide(d);
+			return;  // Обычный прогресс и прогноз не меняются, пока CS блокирует загрузку.
 		}
 		std::string h;
 
@@ -260,8 +270,8 @@ namespace
 		const auto files = Status::looseFiles.load();
 		const double pluginDone = Startup::CountProgress(index, Status::last.plugins);
 		const double looseDone = std::max(scan, Startup::CountProgress(files, Status::last.files));
-		UpdateEstimate(t, pluginAt, pluginDone, looseDone);
-		if (const auto forecast = Startup::Total(t, splashEstimate, gameEstimate)) {
+		UpdateEstimate(normalTime, pluginAt > 0 ? normalTime - (t - pluginAt) : 0, pluginDone, looseDone);
+		if (const auto forecast = Startup::Total(normalTime, splashEstimate, gameEstimate)) {
 			d += std::format(" / ≈{:.0f} с", *forecast);
 		}
 		const bool loading = Status::dataThread != 0;
@@ -1013,6 +1023,34 @@ namespace
 		coverRect = {};
 		coverLayout = {};
 		coverPanel.Reset();
+		nativeShaderArea = false;
+	}
+
+	// CS рисует ImGui прямо в кадр Skyrim, а не в отдельное HWND. Открываем только его область,
+	// не отключая фоновую заставку и не вмешиваясь в цепочку HDR/DLSS/Present.
+	bool UpdateShaderArea(SIZE size, bool show)
+	{
+		HRGN region = nullptr;
+		if (show) {
+			const auto area = Startup::NativeShaderArea(size.cx, size.cy);
+			region = CreateRectRgn(0, 0, size.cx, size.cy);
+			const auto hole = CreateRectRgn(0, 0, area.width, area.height);
+			const bool ok = region && hole && CombineRgn(region, region, hole, RGN_DIFF) != ERROR;
+			if (hole) DeleteObject(hole);
+			if (!ok) {
+				if (region) DeleteObject(region);
+				return false;
+			}
+		}
+		if (!SetWindowRgn(gameCover, region, TRUE)) {
+			if (region) DeleteObject(region);
+			return false;
+		}
+		if (show != nativeShaderArea) {
+			logger::info("[{:6.1f} s] Native CS status area {}", Status::Uptime(), show ? "visible" : "closed");
+		}
+		nativeShaderArea = show;
+		return true;
 	}
 
 	bool UpdateCover(bool a_changed)
@@ -1035,6 +1073,13 @@ namespace
 		const bool layout = !EqualRect(&nextLayout.bounds, &coverLayout.bounds);
 		const auto previous = coverLayout.bounds;
 		coverLayout = nextLayout;
+		const bool reveal = shaderStartup.ShowNative(Status::dataLoaded, Status::mainMenu);
+		const bool regionChanged = reveal != nativeShaderArea || (reveal &&
+			(rc.right - rc.left != coverRect.right - coverRect.left || rc.bottom - rc.top != coverRect.bottom - coverRect.top));
+		if (regionChanged && !UpdateShaderArea({ rc.right - rc.left, rc.bottom - rc.top }, reveal)) {
+			static bool logged = false;
+			if (!std::exchange(logged, true)) logger::warn("Could not reveal native Community Shaders overlay");
+		}
 		if (moved || !IsWindowVisible(gameCover)) {
 			coverRect = rc;
 			if (!SetWindowPos(gameCover, nullptr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
@@ -1608,6 +1653,20 @@ namespace
 					}
 				}
 			}
+			if (ticks % 5 == 1 && Status::postLoad && GetModuleHandleW(L"CommunityShaders.dll")) {
+				static const auto path = [] {
+					const auto dir = logger::log_directory();
+					return dir ? *dir / L"CommunityShaders.log" : std::filesystem::path{};
+				}();
+				shaderLog.Poll(path, shaderStartup);
+			}
+			const bool wasWaiting = shaderStartup.Waiting();
+			const bool waiting = shaderStartup.Update(now, Status::dataLoadedSentAt > 0 && !Status::dataLoaded,
+				dataBusy.shown == "CommunityShaders.dll", now - dataBusy.since);
+			if (wasWaiting != waiting) {
+				logger::info("[{:6.1f} s] CS shader wait {}, ordinary startup clock {:.1f} s",
+					now, waiting ? "started" : "ended", shaderStartup.Elapsed(now));
+			}
 
 			// Меню STB готово после первого кадра или штатного fallback, а не при самом открытии MainMenu.
 			const bool dataLoaded = Status::dataLoaded;
@@ -1648,12 +1707,15 @@ namespace
 				mainTime.Log("main thread");
 				dataTime.Log("data thread until kDataLoaded");
 				handlerTime.Log("data thread in kDataLoaded handlers before SkyLine's");
-				if (ready) {
+				if (ready && !shaderStartup.HadCompilation()) {
 					gameEstimate.Close(readyAt);
 					Status::SaveState({ .plugins = plugins, .seconds = readyAt, .window = windowAt, .files = scanFiles,
 						.splash = { splashEstimate.entered[1], splashEstimate.entered[2] },
 						.game = { gameEstimate.entered[1], gameEstimate.entered[2], gameEstimate.entered[3] }, .stages = windowAt > 0 });
+				} else if (ready) {
+					logger::info("[{:6.1f} s] Shader compilation detected; keeping previous startup timing history", readyAt);
 				}
+				shaderLog.Close();
 				spdlog::default_logger()->flush();
 			}
 		} else if (Status::Uptime() - readyAt > settings.lingerSeconds) {
