@@ -666,6 +666,18 @@ namespace
 				}
 			}
 		}
+		// Фоны полноразмерной заставки ищем в виртуальной Data, а не в физической папке мода SkyLine.
+		wchar_t executable[1024]{};
+		const auto length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
+		if (length && length < std::size(executable)) {
+			const auto data = std::filesystem::path(executable).parent_path() / L"Data";
+			const auto gameImage = [&](const wchar_t* key) -> std::filesystem::path {
+				IniString(key, L"", image, static_cast<DWORD>(std::size(image)));
+				return *image ? data / image : std::filesystem::path{};
+			};
+			s.gameSplashImage = gameImage(L"sGameSplashImage");
+			s.gameSplashWideImage = gameImage(L"sGameSplashWideImage");
+		}
 		const auto text = [&](const wchar_t* a_key) {
 			wchar_t v[64];
 			IniString(a_key, L"", v, static_cast<DWORD>(std::size(v)));

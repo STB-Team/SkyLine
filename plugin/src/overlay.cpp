@@ -3,6 +3,7 @@
 #include "loadscreen.h"
 #include "sampler.h"
 #include "startup_estimate.h"
+#include "startup_art.h"
 #include "state.h"
 
 #include <deque>
@@ -32,6 +33,9 @@ namespace
 	HWINEVENTHOOK     showHook = nullptr;
 	std::vector<std::uint32_t> sourcePixels;
 	UINT              sourceWidth = 0, sourceHeight = 0;
+	std::vector<std::uint32_t> coverPixels;
+	UINT              coverWidth = 0, coverHeight = 0;
+	std::optional<std::filesystem::path> attemptedCoverPath;
 	HBITMAP           coverBitmap = nullptr;
 	RECT              coverRect{};
 	RECT              coverStatus{};
@@ -591,7 +595,7 @@ namespace
 		return false;
 	}
 
-	// Один декодированный оригинал для маленькой заставки и полноразмерной картинки.
+	// Оригинал маленькой заставки; также запасной фон окна игры.
 	void LoadSource()
 	{
 		const auto& path = settings.splashImage;
@@ -613,6 +617,30 @@ namespace
 		}
 		if (!sourcePixels.empty()) {
 			logger::info("Startup art decoded ({}x{})", sourceWidth, sourceHeight);
+		}
+	}
+
+	void LoadCoverSource(int a_width, int a_height)
+	{
+		const auto& path = StartupArt::IsWide(a_width, a_height) && !settings.gameSplashWideImage.empty() ?
+			settings.gameSplashWideImage : settings.gameSplashImage;
+		if (attemptedCoverPath == path) return;
+		attemptedCoverPath = path;
+		coverPixels.clear();
+		if (path.empty()) return;
+		const auto load = [](const std::filesystem::path& file) {
+			const auto name = SKSE::stl::utf16_to_utf8(file.filename().wstring()).value_or("?");
+			const auto hr = DecodeFile(file, coverPixels, coverWidth, coverHeight);
+			if (SUCCEEDED(hr)) {
+				logger::info("Game splash art {} decoded ({}x{})", name, coverWidth, coverHeight);
+				return true;
+			}
+			coverPixels.clear();
+			logger::warn("Game splash art {} not loaded ({:08X})", name, static_cast<std::uint32_t>(hr));
+			return false;
+		};
+		if (!load(path) && path != settings.gameSplashImage && !settings.gameSplashImage.empty()) {
+			load(settings.gameSplashImage);
 		}
 	}
 
@@ -914,12 +942,17 @@ namespace
 	bool ResizeCover(const RECT& a_rect)
 	{
 		const int cx = a_rect.right - a_rect.left, cy = a_rect.bottom - a_rect.top;
-		if (cx <= 0 || cy <= 0 || sourcePixels.empty()) {
+		if (cx <= 0 || cy <= 0) {
 			return false;
 		}
 		if (coverBitmap && cx == coverRect.right - coverRect.left && cy == coverRect.bottom - coverRect.top) {
 			return true;
 		}
+		LoadCoverSource(cx, cy);
+		const auto& pixels = coverPixels.empty() ? sourcePixels : coverPixels;
+		const int w = coverPixels.empty() ? sourceWidth : coverWidth;
+		const int h = coverPixels.empty() ? sourceHeight : coverHeight;
+		if (pixels.empty()) return false;
 		const auto dc = GetDC(nullptr);
 		const auto mem = CreateCompatibleDC(dc);
 		const auto bmp = CreateCompatibleBitmap(dc, cx, cy);
@@ -930,15 +963,13 @@ namespace
 			return false;
 		}
 		const auto old = SelectObject(mem, bmp);
-		// Center crop (cover), без растягивания пропорций на ультрашироких экранах.
-		const int sw = std::max(1, static_cast<int>(std::min<std::int64_t>(sourceWidth, std::int64_t(sourceHeight) * cx / cy)));
-		const int sh = std::max(1, static_cast<int>(std::min<std::int64_t>(sourceHeight, std::int64_t(sourceWidth) * cy / cx)));
+		const auto crop = StartupArt::Cover(w, h, cx, cy);
 		BITMAPINFO bi{};
-		bi.bmiHeader = { sizeof(bi.bmiHeader), static_cast<LONG>(sourceWidth), -static_cast<LONG>(sourceHeight), 1, 32, BI_RGB };
+		bi.bmiHeader = { sizeof(bi.bmiHeader), w, -h, 1, 32, BI_RGB };
 		SetStretchBltMode(mem, HALFTONE);
 		SetBrushOrgEx(mem, 0, 0, nullptr);
-		const auto result = StretchDIBits(mem, 0, 0, cx, cy, (sourceWidth - sw) / 2, (sourceHeight - sh) / 2,
-			sw, sh, sourcePixels.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+		const auto result = StretchDIBits(mem, 0, 0, cx, cy, crop.x, crop.y,
+			crop.width, crop.height, pixels.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
 		SelectObject(mem, old);
 		DeleteDC(mem);
 		if (!result || result == GDI_ERROR) {
@@ -1025,7 +1056,7 @@ namespace
 
 	bool CreateCover()
 	{
-		if (!settings.gameSplash || sourcePixels.empty() || GetModuleHandleW(L"winewayland.drv")) return false;
+		if (!settings.gameSplash || GetModuleHandleW(L"winewayland.drv")) return false;
 		// Не topmost: Alt+Tab и чужие приложения остаются штатными. Layered + transparent пропускает мышь.
 		gameCover = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
 			ClassName, L"SkyLine", WS_POPUP, 0, 0, 0, 0, game, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -1633,6 +1664,7 @@ namespace
 				showHook = nullptr;
 			}
 			std::vector<std::uint32_t>().swap(sourcePixels);
+			std::vector<std::uint32_t>().swap(coverPixels);
 			if (window) {
 				DestroyWindow(window);
 				window = nullptr;
@@ -1793,18 +1825,21 @@ namespace
 			logger::warn("Wine's Wayland driver is in use and the game window can't be hooked, no splash");
 			showSplash = false;
 		}
-		if (showSplash || settings.gameSplash) {
-			const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
-			LoadSource();
-			if (com) CoUninitialize();
-		}
+		const bool com = (showSplash || settings.gameSplash) && SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+		if (showSplash || settings.gameSplash) LoadSource();
 		if (showSplash) {
 			const auto limit = SplashLimit();
 			picture = LoadPicture({ limit.cx - 2, limit.cy - 2 }, pictureSize);
 			CreateSplash();
 			if (waylandDriver) hookedSplash = splash;
 		}
-		if (settings.gameSplash && !sourcePixels.empty() && !waylandDriver) {
+		if (settings.gameSplash && !waylandDriver) {
+			// Предзагрузка подходящего фона до появления окна. ResizeCover перепроверяет реальные размеры.
+			const auto monitor = MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+			MONITORINFO mi{ sizeof(mi) };
+			if (GetMonitorInfoW(monitor, &mi)) {
+				LoadCoverSource(mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top);
+			}
 			// Событие видимости вместо ожидания очередного 100-мс тика; тик остается fallback.
 			showHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, OnWindowShow,
 				GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNTHREAD);
@@ -1821,6 +1856,7 @@ namespace
 		}
 		if (showHook) UnhookWinEvent(showHook);
 		DestroyCover();
+		if (com) CoUninitialize();
 		DeleteObject(headFont);
 		DeleteObject(detailFont);
 		if (logo) {
