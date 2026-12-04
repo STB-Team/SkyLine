@@ -8,6 +8,8 @@
 
 namespace
 {
+	// Подробный аудит нужен для диагностики, но не при обычном запуске.
+	bool verboseLog = false;
 	HMODULE self = nullptr;
 
 	void* PatchImport(HMODULE a_module, const char* a_dll, std::string_view a_func, void* a_hook)
@@ -105,7 +107,8 @@ namespace
 			const bool  track = Status::dataThread && !Status::mainMenu && lower.find('.') != std::string::npos;
 			std::string chain;
 			bool        skse = false;
-			const auto  owner = track ? Sampler::Owner(&chain, &skse) : ""s;
+			const bool  trace = track && verboseLog;
+			const auto  owner = trace ? Sampler::Owner(&chain, &skse) : ""s;
 			const auto  noun = Noun(lower);
 			const auto  tid = GetCurrentThreadId();
 			if (skse && tid == Status::dataThread) {
@@ -115,7 +118,7 @@ namespace
 			{
 				std::scoped_lock l{ Status::shared.lock };
 				if (track) {
-					log = Status::shared.setupFiles.insert(Lower(shown)).second;
+					log = trace && Status::shared.setupFiles.insert(Lower(shown)).second;
 					auto& list = Status::shared.activities;
 					auto  it = std::ranges::find_if(list, [&](const auto& a) { return a.owner == owner && a.noun == noun; });
 					if (it == list.end()) {
@@ -173,7 +176,7 @@ namespace
 			logger::info("[{:6.1f} s] Plugins are loaded on thread {} (main thread {})", now, tid, Status::mainThread.load());
 		}
 		static std::atomic<bool> reopenLogged{ false };
-		if (first) {
+		if (verboseLog && first) {
 			logger::info("[{:6.1f} s] {} {}/{} {}", now, load ? "load" : "header", index, total, name);
 		} else if (setup && !reopenLogged.exchange(true)) {
 			logger::info("[{:6.1f} s] Game data setup opens loaded plugins again, first: {}", now, name);
@@ -308,7 +311,9 @@ namespace
 		}
 		const auto name = BaseName(a_path);
 		const auto now = Status::Uptime();
-		logger::info("[{:6.1f} s] SKSE loads {}", now, name);
+		if (verboseLog) {
+			logger::info("[{:6.1f} s] SKSE loads {}", now, name);
+		}
 		std::scoped_lock l{ Status::shared.lock };
 		Status::shared.library = name;
 		Status::shared.libraryAt = now;
@@ -733,11 +738,12 @@ namespace
 			spdlog::set_default_logger(std::move(off));
 			return;
 		}
+		verboseLog = IniInt(L"bVerboseLog", 0) != 0;
 		*path /= std::format("{}.log", Version::PROJECT);
 		auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path->string(), true);
 		auto log = std::make_shared<spdlog::logger>("global log"s, std::move(sink));
 		log->set_level(spdlog::level::info);
-		log->flush_on(spdlog::level::info);
+		log->flush_on(spdlog::level::warn);
 		spdlog::set_default_logger(std::move(log));
 		spdlog::set_pattern("[%H:%M:%S.%e] %v"s);
 	}
@@ -799,31 +805,13 @@ namespace Status
 	}
 }
 
-// The VR build has no version data, so SKSE for AE refuses it instead of loading it on the wrong game.
-#ifndef ENABLE_SKYRIM_VR
-extern "C" DLLEXPORT constinit auto SKSEPlugin_Version = []() {
-	SKSE::PluginVersionData v;
-	v.PluginVersion({ Version::MAJOR, Version::MINOR, Version::PATCH, 0 });
-	v.PluginName(Version::PROJECT);
-	v.AuthorName("local build");
-	v.UsesAddressLibrary();
-	// The structures read (renderer windows, UI, data handler files) are the same before and after 1.6.629.
-	v.UsesNoStructs();
-	return v;
-}();
-#endif
-
-// SKSE for SE 1.5.97 and for VR asks this instead of reading SKSEPlugin_Version.
-extern "C" DLLEXPORT bool SKSEPlugin_Query([[maybe_unused]] const SKSE::QueryInterface* a_skse, SKSE::PluginInfo* a_info)
+// Сборка STB предназначена только для Skyrim SE 1.5.97.
+extern "C" DLLEXPORT bool SKSEPlugin_Query(const SKSE::QueryInterface* a_skse, SKSE::PluginInfo* a_info)
 {
 	a_info->infoVersion = SKSE::PluginInfo::kVersion;
 	a_info->name = Version::PROJECT.data();
 	a_info->version = REL::Version(Version::MAJOR, Version::MINOR, Version::PATCH).pack();
-#ifdef ENABLE_SKYRIM_VR
-	return a_skse->RuntimeVersion() == SKSE::RUNTIME_VR_1_4_15;
-#else
-	return true;
-#endif
+	return a_skse->RuntimeVersion() == SKSE::RUNTIME_1_5_97;
 }
 
 extern "C" DLLEXPORT bool SKSEPlugin_Load(const SKSE::LoadInterface* a_skse)
@@ -831,7 +819,7 @@ extern "C" DLLEXPORT bool SKSEPlugin_Load(const SKSE::LoadInterface* a_skse)
 	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 		reinterpret_cast<LPCWSTR>(&InitializeLog), &self);
 	InitializeLog();
-	SKSE::Init(a_skse, { .log = false });
+	SKSE::Init(a_skse);
 
 	const auto game = REL::Module::get().version();
 	logger::info("[{:6.1f} s] {} {} (game {})", Status::Uptime(), Version::PROJECT, Version::NAME, game.string());

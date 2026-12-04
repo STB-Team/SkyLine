@@ -2,6 +2,7 @@
 #include "frame.h"
 #include "loadscreen.h"
 #include "sampler.h"
+#include "startup_estimate.h"
 #include "state.h"
 
 #include <deque>
@@ -35,70 +36,15 @@ namespace
 	std::wstring      head;
 	std::wstring      detail;
 	bool              closing = false;
+	bool              startupTimedOut = false;
+	bool              waitingForStbMenu = false;
 	double            readyAt = 0;
 	double            windowAt = 0;  // when the game window appeared, the splash bar ends there and the game bar starts
 
-	// A bar split into stages that end at set points on the bar, never moving back.
-	template <int N>
-	struct Estimate
-	{
-		double end[N]{};      // where each stage ends on the bar
-		double seconds[N]{};  // how long each stage took last start, 0 when unknown
-		double entered[N]{};  // when each stage was entered this start, saved for the next
-		int    stage = -1;
-		double from = 0;
-		double value = 0;
-
-		// Stage ends from the last start's times (start, each later stage entered, end), else a_steps equal steps per stage.
-		void Init(const double (&a_marks)[N + 1], bool a_last, const int (&a_steps)[N])
-		{
-			const double total = a_marks[N] - a_marks[0];
-			int          all = 0;
-			for (const int s : a_steps) {
-				all += s;
-			}
-			for (int s = 0, steps = 0; s < N; ++s) {
-				steps += a_steps[s];
-				seconds[s] = a_last && total > 0 ? a_marks[s + 1] - a_marks[s] : 0.0;
-				end[s] = a_last && total > 0 ? (a_marks[s + 1] - a_marks[0]) / total : double(steps) / all;
-			}
-		}
-
-		// a_done: the stage's own progress (0..1) when it is known, else time against the last start's, else it holds
-		void Update(int a_stage, double a_done = -1)
-		{
-			const double t = Status::Uptime();
-			if (a_stage > stage) {
-				for (int s = std::max(stage, 0) + 1; s <= a_stage; ++s) {
-					entered[s] = t;
-				}
-				if (a_stage > 0) {
-					value = std::max(value, end[a_stage - 1]);  // a finished stage jumps to its end
-				}
-			}
-			if (a_stage != stage) {
-				stage = a_stage;
-				from = std::min(value, end[stage]);
-			}
-			const double done = a_done >= 0 ? std::min(a_done, 1.0) :
-			                    seconds[stage] > 0 ? std::min(0.95, (t - entered[stage]) / seconds[stage]) : 0.0;
-			value = std::max(value, from + (end[stage] - from) * done);
-		}
-
-		// Stages skipped this start count as entered when the next one was.
-		void Close(double a_end)
-		{
-			for (int s = N - 1; s > 0; --s) {
-				if (!entered[s]) {
-					entered[s] = s + 1 < N ? entered[s + 1] : a_end;
-				}
-			}
-		}
-	};
-	// Splash: SKSE plugins, engine start, loose file scan (an equal step per top folder on a first start).
-	Estimate<3> splashEstimate;
-	// Game window: engine start, plugin loading (until 2 s without a plugin file), game data setup, main menu.
-	Estimate<4> gameEstimate;
+	// Заставка: плагины SKSE, запуск движка, сканирование файлов вне архивов.
+	Startup::Estimate<3> splashEstimate;
+	// Окно игры: запуск движка, плагины, подготовка игровых данных, подготовка главного меню.
+	Startup::Estimate<4> gameEstimate;
 	constexpr double FinishSeconds = 0.5;  // a bar fills up from where it is once its part is done
 	double           splashFrom = 0;
 	std::uint32_t    scanFiles = 0;    // loose files listed before the game window
@@ -220,41 +166,70 @@ namespace
 		return best;
 	}
 
-	void UpdateEstimate(double a_pluginAt, std::uint32_t a_index, std::uint32_t a_total, double a_scan)
+	bool StbMenuReady()
+	{
+		// Ищем необязательный экспорт только после kDataLoaded и открытия главного меню.
+		using Query = std::uint32_t (*)() noexcept;
+		static const auto query = [] {
+			const auto stb = GetModuleHandleW(L"STB.dll");
+			return stb ? reinterpret_cast<Query>(GetProcAddress(stb, "STB_GetStartupMenuState")) : nullptr;
+		}();
+		return !query || query() == 1;
+	}
+
+	void UpdateEstimate(double a_now, double a_pluginAt, double a_pluginDone, double a_scanDone)
 	{
 		if (!windowAt) {
-			// the scan follows the file count when the last start gave a total, else the top folder it is in
 			const int stage = !Status::postLoad ? 0 : !Status::scanStart ? 1 : 2;
-			splashEstimate.Update(stage, stage < 2 ? -1 : Status::last.files ? double(Status::looseFiles) / Status::last.files : a_scan);
+			splashEstimate.Update(stage, a_now, stage == 2 ? a_scanDone : -1);
 		} else {
-			const bool loading = Status::Uptime() - a_pluginAt < 2.0;
+			const bool loading = a_now - a_pluginAt < 2.0;
 			const int  stage = !Status::dataThread ? 0 : Status::dataLoaded ? 3 : loading ? 1 : 2;
-			// plugin loading follows the file count when the last start gave a total
-			const bool counted = stage == 1 && a_total;
-			gameEstimate.Update(stage, counted ? double(a_index) / a_total : -1);
+			gameEstimate.Update(stage, a_now, stage == 1 ? a_pluginDone : -1);
 		}
 	}
 
 	std::wstring Wide(std::string_view a_s) { return SKSE::stl::utf8_to_utf16(a_s).value_or(L"?"s); }
 
+	std::string_view LocalizedNoun(std::string_view a_noun)
+	{
+		static constexpr std::pair<std::string_view, std::string_view> labels[] = {
+			{ "scripts", "скрипты" }, { "animations", "анимации" }, { "models", "модели" },
+			{ "textures", "текстуры" }, { "quest start lists", "списки запуска квестов" }, { "strings", "строки" },
+			{ "morphs", "морфы" }, { "LOD settings", "настройки LOD" }, { "archives", "архивы" },
+			{ "interface files", "файлы интерфейса" }, { "sounds", "звуки" }, { "config files", "файлы конфигурации" }
+		};
+		for (const auto& [noun, label] : labels) {
+			if (noun == a_noun) {
+				return label;
+			}
+		}
+		return "файлы";
+	}
+
 	void ComposeText()
 	{
 		const double t = closing ? readyAt : Status::Uptime();
-		std::string  h;
-		std::string  d = std::format("{:.0f}s", t);
-		if (Status::last.seconds > 0) {
-			d += std::format("/{:.0f}s", Status::last.seconds);
+		std::string  d = std::format("{:.0f} с", t);
+		if (closing) {
+			if (startupTimedOut) {
+				head = waitingForStbMenu ? L"Истекло время ожидания меню STB" : L"Истекло время ожидания главного меню";
+			} else {
+				head = Wide(std::format("Запуск завершён за {:.1f} с", readyAt));
+			}
+			detail = Wide(d);
+			return;
 		}
+		std::string h;
 
 		std::string plugin, reopened, library, file, folder;
 		std::vector<Status::Activity> activities;
-		std::uint32_t index = 0, total = 0;
+		std::uint32_t index = 0;
 		double        pluginAt = 0, reopenedAt = 0, libraryAt = 0, fileAt = 0, folderAt = 0, scan = 0;
 		{
 			std::scoped_lock l{ Status::shared.lock };
 			plugin = Status::shared.plugin;
 			index = Status::shared.pluginIndex;
-			total = Status::shared.pluginTotal;
 			pluginAt = Status::shared.pluginAt;
 			reopened = Status::shared.reopened;
 			reopenedAt = Status::shared.reopenedAt;
@@ -268,65 +243,71 @@ namespace
 			activities = Status::shared.activities;
 		}
 		const bool scanning = !folder.empty() && t - folderAt < 1.5;
-		UpdateEstimate(pluginAt, index, total, scan);
-		const bool loading = Status::dataThread != 0;  // the load pass has started
+		const auto files = Status::looseFiles.load();
+		const double pluginDone = Startup::CountProgress(index, Status::last.plugins);
+		const double looseDone = std::max(scan, Startup::CountProgress(files, Status::last.files));
+		UpdateEstimate(t, pluginAt, pluginDone, looseDone);
+		if (const auto forecast = Startup::Total(t, splashEstimate, gameEstimate)) {
+			d += std::format(" / ~{:.0f} с", *forecast);
+		}
+		const bool loading = Status::dataThread != 0;
+		const bool setup = loading && t - pluginAt >= 2.0;
 
 		// Game data setup and main menu preparation: files being opened by kind and owner, else a plugin running.
 		const auto* activity = loading && !Status::mainMenu ? PickActivity(activities, t) : nullptr;
 		std::string doing;
 		if (activity) {
-			doing = (activity->owner.empty() ? "loading "s : activity->owner + " loading ") + std::string(activity->noun);
+			doing = std::format("загружаются {}", LocalizedNoun(activity->noun));
+			if (!activity->owner.empty()) {
+				doing += " (" + activity->owner + ")";
+			}
 		} else if (dataBusy.IsPlugin()) {
 			doing = dataBusy.shown;
 		} else if (mainBusy.IsPlugin()) {
 			doing = mainBusy.shown;
 		}
 
-		if (closing) {
-			h = std::format("Startup finished in {:.1f} s", readyAt);
-		} else if (!Status::postLoad) {
+		if (!Status::postLoad) {
 			if (!library.empty() && t - libraryAt < 1.5) {
-				h = "Loading SKSE plugin: " + library;
+				h = "Загрузка плагина SKSE: " + library;
 			} else if (mainBusy.IsPlugin()) {
-				h = "Starting SKSE plugin: " + mainBusy.shown;
+				h = "Запуск плагина SKSE: " + mainBusy.shown;
 			} else {
-				h = "Loading SKSE plugins";
+				h = "Загрузка плагинов SKSE";
 			}
 		} else if (!Status::dataLoaded && !loading && index && t - pluginAt < 1.0) {
-			h = std::format("Checking plugin files {}: {}", index, plugin);
+			h = std::format("Проверка файла плагина {}: {}", index, plugin);
 		} else if (!Status::dataLoaded && !loading && scanning) {
-			h = "Scanning loose files: " + folder;
+			h = "Сканирование файлов вне архивов: " + folder;
 		} else if (!Status::dataLoaded && !loading) {
-			h = mainBusy.IsPlugin() ? "Starting engine: " + mainBusy.shown : "Starting engine"s;
+			h = mainBusy.IsPlugin() ? "Запуск движка: " + mainBusy.shown : "Запуск движка"s;
 		} else if (!Status::dataLoaded) {
-			if (index >= total && t - pluginAt > 2.0) {
+			if (setup) {
 				if (doing.empty() && !reopened.empty() && t - reopenedAt < 1.5) {
 					doing = reopened;
 				}
-				h = doing.empty() ? "Setting up game data"s : "Setting up game data: " + doing;
-			} else if (total) {
-				h = std::format("Loading plugin {}/{}: {}", index, total, plugin);
+				h = doing.empty() ? "Подготовка игровых данных"s : "Подготовка игровых данных: " + doing;
+			} else if (pluginDone >= 0) {
+				h = std::format("Загрузка плагина {}/~{}: {}", index, Status::last.plugins, plugin);
 			} else {
-				h = std::format("Loading plugin {}: {}", index, plugin);
+				h = std::format("Загрузка плагина {}: {}", index, plugin);
 			}
 		} else if (!Status::mainMenu) {
-			h = doing.empty() ? "Preparing main menu"s : "Preparing main menu: " + doing;
+			h = doing.empty() ? "Подготовка главного меню"s : "Подготовка главного меню: " + doing;
 		} else {
-			h = std::format("Main menu shown, still loading plugin {}/{}: {}", index, total, plugin);
+			h = waitingForStbMenu ? "Ожидание готовности меню STB" : "Завершение запуска";
 		}
 
-		if (!closing) {
-			if (scanning && Status::last.files) {
-				d += std::format(" · {}/{} loose files", Status::looseFiles.load(), Status::last.files);
-			} else if (scanning) {
-				d += std::format(" · {} loose files", Status::looseFiles.load());
-			}
-			if (activity && (Status::dataLoaded || (index >= total && t - pluginAt > 2.0))) {
-				d += std::format(" · {} {}", activity->count, activity->noun);
-			}
-			if (!file.empty() && t - fileAt < 1.5) {
-				d += " · file: " + file;
-			}
+		if (scanning && Status::last.files && files <= Status::last.files) {
+			d += std::format(" · файлы вне архивов: {}/~{}", files, Status::last.files);
+		} else if (scanning) {
+			d += std::format(" · файлы вне архивов: {}", files);
+		}
+		if (activity && (Status::dataLoaded || setup)) {
+			d += std::format(" · {}: {}", LocalizedNoun(activity->noun), activity->count);
+		}
+		if (!file.empty() && t - fileAt < 1.5) {
+			d += " · файл: " + file;
 		}
 		head = Wide(h);
 		detail = Wide(d);
@@ -1091,7 +1072,7 @@ namespace
 		}
 		// A normal app window, so it is in the taskbar and alt-tab (Wine leaves NOACTIVATE windows out of both).
 		// WS_MINIMIZEBOX tells the window manager (via Wine's Motif hints) that it may be minimized.
-		splash = CreateWindowExW(WS_EX_APPWINDOW | (pictureAlpha ? WS_EX_LAYERED : 0), ClassName, L"Skyrim startup", WS_POPUP | WS_MINIMIZEBOX, splashAt.x,
+		splash = CreateWindowExW(WS_EX_APPWINDOW | (pictureAlpha ? WS_EX_LAYERED : 0), ClassName, L"Запуск Skyrim", WS_POPUP | WS_MINIMIZEBOX, splashAt.x,
 			splashAt.y, size.cx, size.cy, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
 		if (!splash) {
 			logger::error("CreateWindowEx (splash) failed ({})", GetLastError());
@@ -1130,6 +1111,7 @@ namespace
 	{
 		logger::info("[{:6.1f} s] Splash closed, closing the game", Status::Uptime());
 		DestroySplash();
+		spdlog::default_logger()->flush();
 		TerminateProcess(GetCurrentProcess(), 0);
 	}
 
@@ -1249,16 +1231,16 @@ namespace
 		}
 		std::string h;
 		if (a_s.saveSize && a_s.saveRead < a_s.saveSize) {
-			h = std::format("Reading save {:.1f}/{:.1f} MB", a_s.saveRead / 1048576.0, a_s.saveSize / 1048576.0);
+			h = std::format("Чтение сохранения {:.1f}/{:.1f} МБ", a_s.saveRead / 1048576.0, a_s.saveSize / 1048576.0);
 		} else {
-			h = a_s.cell.empty() ? "Loading"s : "Loading " + a_s.cell;
+			h = a_s.cell.empty() ? "Загрузка"s : "Загрузка: " + a_s.cell;
 		}
-		std::string d = std::format("{:.0f}s", a_now - a_s.startedAt);
+		std::string d = std::format("{:.0f} с", a_now - a_s.startedAt);
 		if (!file.empty() && a_now - fileAt < 1.5) {
 			d += " · " + file;
 		}
 		if (mainBusy.IsPlugin()) {
-			d += " · " + mainBusy.shown + " running";
+			d += " · работает " + mainBusy.shown;
 		}
 		head = Wide(h);
 		detail = Wide(d);
@@ -1383,12 +1365,19 @@ namespace
 				}
 			}
 
-			// Done once the main menu is up and data is loaded, or 3 minutes after kDataLoaded if no main menu shows up.
-			const bool ready = Status::dataLoaded && Status::mainMenu;
-			const bool timeout = Status::dataLoaded && Status::Uptime() - Status::dataLoadedAt > 180.0;
+			// Меню STB готово после первого кадра или штатного fallback, а не при самом открытии MainMenu.
+			const bool dataLoaded = Status::dataLoaded;
+			const bool gameReady = dataLoaded && Status::mainMenu;
+			const bool ready = gameReady && StbMenuReady();
+			if (gameReady && !ready && !waitingForStbMenu) {
+				waitingForStbMenu = true;
+				logger::info("[{:6.1f} s] Waiting for STB menu", Status::Uptime());
+			}
+			const bool timeout = dataLoaded && Status::Uptime() - Status::dataLoadedAt >= 180.0;
 			if (ready || timeout) {
 				closeFrom = Progress(false);
 				closing = true;
+				startupTimedOut = !ready;
 				readyAt = Status::Uptime();
 				Status::done = true;
 				std::uint32_t                 plugins;
@@ -1398,11 +1387,17 @@ namespace
 					plugins = static_cast<std::uint32_t>(Status::shared.loaded.size());
 					activities = Status::shared.activities;
 				}
-				logger::info("[{:6.1f} s] {} ({} plugins)", readyAt,
-					ready ? "Main menu up, startup finished" : "No main menu 180 s after kDataLoaded, closing", plugins);
+				if (ready) {
+					logger::info("[{:6.1f} s] {} ({} plugins)", readyAt,
+						waitingForStbMenu ? "STB menu ready, startup finished" : "Main menu up, startup finished", plugins);
+				} else {
+					logger::warn("[{:6.1f} s] {} ({} plugins)", readyAt,
+						waitingForStbMenu ? "STB menu not ready 180 s after kDataLoaded, closing" :
+						                    "No main menu 180 s after kDataLoaded, closing", plugins);
+				}
 				std::ranges::sort(activities, {}, &Status::Activity::firstAt);
 				for (const auto& a : activities) {
-					logger::info("  {} loading {}: {} files, {:.1f}-{:.1f} s", a.owner.empty() ? "game"s : a.owner, a.noun,
+					logger::info("  {} loading {}: {} files, {:.1f}-{:.1f} s", a.owner.empty() ? "unattributed"s : a.owner, a.noun,
 						a.count, a.firstAt, a.lastAt);
 				}
 				logger::info("Sampled time by the plugin or game code running, system DLLs skipped:");
@@ -1410,12 +1405,12 @@ namespace
 				dataTime.Log("data thread until kDataLoaded");
 				handlerTime.Log("data thread in kDataLoaded handlers before SkyLine's");
 				if (ready) {
-					splashEstimate.Close(windowAt);
 					gameEstimate.Close(readyAt);
 					Status::SaveState({ .plugins = plugins, .seconds = readyAt, .window = windowAt, .files = scanFiles,
 						.splash = { splashEstimate.entered[1], splashEstimate.entered[2] },
-						.game = { gameEstimate.entered[1], gameEstimate.entered[2], gameEstimate.entered[3] }, .stages = true });
+						.game = { gameEstimate.entered[1], gameEstimate.entered[2], gameEstimate.entered[3] }, .stages = windowAt > 0 });
 				}
+				spdlog::default_logger()->flush();
 			}
 		} else if (Status::Uptime() - readyAt > settings.lingerSeconds) {
 			DestroySplash();
@@ -1455,10 +1450,13 @@ namespace
 				GetWindowRect(game, &gameRect);
 				logger::info("[{:6.1f} s] Game window found ({}x{})", Status::Uptime(), gameRect.right - gameRect.left,
 					gameRect.bottom - gameRect.top);
-				splashFrom = Progress(true);
-				windowAt = Status::Uptime();
-				gameEstimate.entered[0] = windowAt;
-				scanFiles = Status::looseFiles;
+				if (!windowAt) {
+					splashFrom = Progress(true);
+					windowAt = Status::Uptime();
+					splashEstimate.Close(windowAt);
+					gameEstimate.entered[0] = windowAt;
+					scanFiles = Status::looseFiles;
+				}
 				// When the game took the foreground while this thread wasn't taking messages, the splash's deactivation is still queued and it looks active.
 				// Closing or keeping it in that state left the game inactive behind a black main menu, so the queue is handled first, timers left out since they would run this tick again.
 				if (splash && splashFocused && GetActiveWindow() == splash && GetForegroundWindow() != splash) {
@@ -1593,10 +1591,12 @@ namespace
 		wc.lpszClassName = ClassName;
 		RegisterClassExW(&wc);
 
-		const double splashMarks[] = { 0, Status::last.splash[0], Status::last.splash[1], Status::last.window };
+		const double historyTotal = std::isfinite(Status::last.seconds) && Status::last.seconds > 0 ? Status::last.seconds : 0.0;
+		// Если в старой истории есть только общее время, делим его между двумя частями запуска.
+		const double historyWindow = Status::last.window > 0 && Status::last.window < historyTotal ? Status::last.window : historyTotal / 2;
+		const double splashMarks[] = { 0, Status::last.splash[0], Status::last.splash[1], historyWindow };
 		splashEstimate.Init(splashMarks, Status::last.stages, { 1, 1, static_cast<int>(std::size(Status::scanFolders)) });
-		const double gameMarks[] = { Status::last.window, Status::last.game[0], Status::last.game[1], Status::last.game[2],
-			Status::last.seconds };
+		const double gameMarks[] = { historyWindow, Status::last.game[0], Status::last.game[1], Status::last.game[2], historyTotal };
 		gameEstimate.Init(gameMarks, Status::last.stages, { 1, 1, 1, 1 });
 
 		logger::info("[{:6.1f} s] Overlay thread started (dpi {}, stage ends {} splash {:.2f} {:.2f} game {:.2f} {:.2f} {:.2f})",
@@ -1647,6 +1647,7 @@ namespace
 		}
 		UnregisterClassW(ClassName, GetModuleHandleW(nullptr));
 		logger::info("[{:6.1f} s] Overlay closed", Status::Uptime());
+		spdlog::default_logger()->flush();
 	}
 }
 

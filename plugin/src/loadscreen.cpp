@@ -62,7 +62,7 @@ namespace
 	// Jumps from a_at to the stub, the rest of a patched instruction becomes NOPs (the stub resumes after it).
 	void Branch(std::uintptr_t a_at, std::size_t a_size, std::uintptr_t a_stub)
 	{
-		static_cast<void>(SKSE::GetTrampoline().write_branch<5>(a_at, a_stub, true));
+		static_cast<void>(SKSE::GetTrampoline().write_branch<5>(a_at, a_stub));
 		if (a_size > 5) {
 			const std::vector<std::uint8_t> nops(a_size - 5, 0x90);
 			REL::safe_write(a_at + 5, nops.data(), nops.size());
@@ -72,7 +72,7 @@ namespace
 	// A lock inc or lock dec of an engine counter, replayed in the stub before it counts it.
 	struct CounterSite
 	{
-		REL::RelocationID          function;
+		REL::ID                    function;
 		std::ptrdiff_t             offset;
 		std::vector<std::uint8_t> bytes;
 		LoadScreen::Queue          queue;
@@ -94,22 +94,17 @@ namespace
 		Branch(a_at, a_site.bytes.size(), Place(c));
 	}
 
-	void HookCounters(bool a_se)
+	void HookCounters()
 	{
 		using Q = LoadScreen::Queue;
 		std::vector<CounterSite> sites = {
-			{ REL::RelocationID(18675, 19155), 0x07, { 0xF0, 0xFF, 0x80, 0x6C, 0x01, 0x00, 0x00 }, LoadScreen::kCritical, true },
-			{ REL::RelocationID(18676, 19156), 0x0C, { 0xF0, 0xFF, 0x88, 0x6C, 0x01, 0x00, 0x00 }, LoadScreen::kCritical, false },
-			{ REL::RelocationID(18672, 19151), 0x07, { 0xF0, 0xFF, 0x80, 0x70, 0x01, 0x00, 0x00 }, LoadScreen::kRefs, true },
-			{ REL::RelocationID(18673, 19152), 0x0C, { 0xF0, 0xFF, 0x88, 0x70, 0x01, 0x00, 0x00 }, LoadScreen::kRefs, false },
-			{ REL::RelocationID(18677, 19159), 0x4E, { 0xF0, 0xFF, 0x81, 0x74, 0x01, 0x00, 0x00 }, LoadScreen::kDistant, true },
-			{ REL::RelocationID(18678, 19160), 0x69, { 0xF0, 0xFF, 0x88, 0x74, 0x01, 0x00, 0x00 }, LoadScreen::kDistant, false },
+			{ REL::ID(18675), 0x07, { 0xF0, 0xFF, 0x80, 0x6C, 0x01, 0x00, 0x00 }, LoadScreen::kCritical, true },
+			{ REL::ID(18676), 0x0C, { 0xF0, 0xFF, 0x88, 0x6C, 0x01, 0x00, 0x00 }, LoadScreen::kCritical, false },
+			{ REL::ID(18672), 0x07, { 0xF0, 0xFF, 0x80, 0x70, 0x01, 0x00, 0x00 }, LoadScreen::kRefs, true },
+			{ REL::ID(18673), 0x0C, { 0xF0, 0xFF, 0x88, 0x70, 0x01, 0x00, 0x00 }, LoadScreen::kRefs, false },
+			{ REL::ID(18677), 0x4E, { 0xF0, 0xFF, 0x81, 0x74, 0x01, 0x00, 0x00 }, LoadScreen::kDistant, true },
+			{ REL::ID(18678), 0x69, { 0xF0, 0xFF, 0x88, 0x74, 0x01, 0x00, 0x00 }, LoadScreen::kDistant, false },
 		};
-		// On SE the background counter instruction is 4 bytes, too short for a jump without decoding the next one.
-		if (!a_se) {
-			sites.push_back({ REL::RelocationID(12902, 13049), 0xA0, { 0xF0, 0x41, 0xFF, 0x47, 0x68 }, LoadScreen::kBackground, true });
-			sites.push_back({ REL::RelocationID(12902, 13049), 0x363, { 0xF0, 0x41, 0xFF, 0x4F, 0x68 }, LoadScreen::kBackground, false });
-		}
 		// A queue counts only when both its sites match, the other queues still count.
 		std::uintptr_t at[16]{};
 		bool           ok[LoadScreen::kQueues]{};
@@ -157,7 +152,9 @@ namespace
 	// The queue type is shared, only IOManager's post-processing queue (its pointer at +0xE0) counts.
 	bool IsPostQueue(void* a_queue)
 	{
-		const auto manager = reinterpret_cast<std::uintptr_t>(RE::IOManager::GetSingleton());
+		// CommonLibSSE-NG v12 RE::IOManager::GetSingleton(), SE 1.5.97.
+		static REL::Relocation<void**> singleton{ REL::ID(524542) };
+		const auto manager = reinterpret_cast<std::uintptr_t>(*singleton);
 		return manager && *reinterpret_cast<void**>(manager + 0xE0) == a_queue;
 	}
 	void PostQueued(void* a_queue)
@@ -190,9 +187,9 @@ namespace
 		}
 		// lock inc/dec dword [rcx+0x14], ret, and the count getter mov eax [rcx+0x14], ret
 		REL::Relocation<std::uintptr_t> post{ RE::VTABLE_SynchronizedPriorityQueue_NiPointer_IOTask__[0] };
-		const auto enqueue = REL::Relocation<std::uintptr_t>(REL::RelocationID(13095, 13241)).address();
-		const auto complete = REL::Relocation<std::uintptr_t>(REL::RelocationID(13073, 13222)).address();
-		const auto count = REL::Relocation<std::uintptr_t>(REL::RelocationID(13089, 13235)).address();
+		const auto enqueue = REL::Relocation<std::uintptr_t>(REL::ID(13095)).address();
+		const auto complete = REL::Relocation<std::uintptr_t>(REL::ID(13073)).address();
+		const auto count = REL::Relocation<std::uintptr_t>(REL::ID(13089)).address();
 		if (Slot(post.address(), 1) == enqueue && Slot(post.address(), 2) == complete && Slot(post.address(), 3) == count &&
 			Matches(enqueue, { 0xF0, 0xFF, 0x41, 0x14, 0xC3 }) && Matches(complete, { 0xF0, 0xFF, 0x49, 0x14, 0xC3 }) &&
 			Matches(count, { 0x8B, 0x41, 0x14, 0xC3 })) {
@@ -205,7 +202,7 @@ namespace
 	}
 
 	// The one call from a_caller to a_callee, found by its target inside the caller's bounds from the unwind table.
-	std::uintptr_t FindCall(REL::RelocationID a_caller, REL::RelocationID a_callee)
+	std::uintptr_t FindCall(REL::ID a_caller, REL::ID a_callee)
 	{
 		const auto caller = REL::Relocation<std::uintptr_t>(a_caller).address();
 		const auto callee = REL::Relocation<std::uintptr_t>(a_callee).address();
@@ -231,7 +228,7 @@ namespace
 	// Redirects a call that queues a reference to a stub that stores the reference and the cell (rcx), then jumps to the callee.
 	// The site stays a call and the stub returns through the callee, so a plugin that hooks the same call later and calls the stub as the original function gets back to its own code.
 	// push rax, mov rax lastRef, mov [rax] ref, mov rax lastCell, mov [rax] rcx, pop rax, jmp [callee]
-	void HookRefCall(REL::RelocationID a_caller, REL::RelocationID a_callee, std::uint8_t a_storeModrm, std::string_view a_name)
+	void HookRefCall(REL::ID a_caller, REL::ID a_callee, std::uint8_t a_storeModrm, std::string_view a_name)
 	{
 		const auto at = FindCall(a_caller, a_callee);
 		if (!at) {
@@ -298,7 +295,7 @@ namespace
 			if (const auto cell = a_cell ? a_cell->As<RE::TESObjectCELL>() : nullptr) {
 				const char* name = cell->GetFullName();
 				if ((!name || !*name) && !cell->IsInteriorCell()) {
-					if (const auto world = cell->GetRuntimeData().worldSpace) {
+					if (const auto world = cell->worldSpace) {
 						name = world->GetFullName();
 					}
 				}
@@ -355,17 +352,12 @@ namespace LoadScreen
 {
 	void Install()
 	{
-		if (REL::Module::IsVR()) {
-			logger::info("Loading screen progress isn't available on VR");
-			return;
-		}
 		SKSE::AllocTrampoline(1 << 12);
-		const bool se = REL::Module::get().version() < REL::Version(1, 6, 0, 0);
-		HookCounters(se);
+		HookCounters();
 		HookTaskQueues();
-		HookRefCall(REL::RelocationID(12910, 13057), REL::RelocationID(18672, 19151), 0x38, "object reference");  // mov [rax], rdi
-		HookRefCall(REL::RelocationID(19391, 19818), REL::RelocationID(18672, 19151), 0x18, "moved reference");   // mov [rax], rbx
-		HookRefCall(REL::RelocationID(17811, 18223), REL::RelocationID(18677, 19159), 0x10, "distant reference"); // mov [rax], rdx
+		HookRefCall(REL::ID(12910), REL::ID(18672), 0x38, "object reference");  // mov [rax], rdi
+		HookRefCall(REL::ID(19391), REL::ID(18672), 0x18, "moved reference");   // mov [rax], rbx
+		HookRefCall(REL::ID(17811), REL::ID(18677), 0x10, "distant reference"); // mov [rax], rdx
 		std::string list;
 		for (std::size_t q = 0; q < kQueues; ++q) {
 			list += std::format("{}{} {}", list.empty() ? "" : ", ", queueNames[q], counted[q] ? "yes" : "no");

@@ -464,8 +464,8 @@ float4 ps(V i) : SV_Target
 	// The game's UI render target, referenced, when a mod moved the UI into a layer it lays over the frame before or after Present (Community Shaders), else null.
 	ID3D11RenderTargetView* UiLayer(ID3D11Texture2D* a_back, const D3D11_TEXTURE2D_DESC& a_backDesc)
 	{
-		const auto data = RE::BSGraphics::Renderer::GetRendererDataSingleton();
-		auto* const rtv = data ? reinterpret_cast<ID3D11RenderTargetView*>(data->renderTargets[RE::RENDER_TARGETS::kFRAMEBUFFER].RTV) : nullptr;
+		const auto data = RE::BSGraphics::Renderer::GetRendererData();
+		auto* const rtv = data ? data->renderTargets[RE::RENDER_TARGET::kFRAMEBUFFER].RTV : nullptr;
 		if (!rtv) {
 			return nullptr;
 		}
@@ -822,8 +822,8 @@ namespace Frame
 {
 	bool TryHook()
 	{
-		const auto data = RE::BSGraphics::Renderer::GetRendererDataSingleton();
-		const auto swapChain = data ? reinterpret_cast<IDXGISwapChain*>(data->renderWindows[0].swapChain) : nullptr;
+		const auto data = RE::BSGraphics::Renderer::GetRendererData();
+		const auto swapChain = data ? data->renderWindows[0].swapChain : nullptr;
 		// Another wrapper can replace the stored swapchain right after the game sets it, and the replaced one is still called
 		// from inside the new one, but draws there can miss the screen. So hook only one seen on two calls in a row.
 		static IDXGISwapChain* seen = nullptr;

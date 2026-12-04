@@ -6,6 +6,11 @@ Adds a splash screen with the progress bar before the Skyrim window appears.
 
 Adds a progress bar and shows what is loading while the game starts.
 
+STB adaptation of SkyLine for Skyrim SE 1.5.97: Russian startup status, a live
+estimate based on the previous comparable stages and the time spent so far, and
+optional synchronization with STB's first main-menu presentation via
+`STB_GetStartupMenuState`. Without that export, normal MainMenu detection is used.
+
 ## Settings
 Settings are in `SKSE/Plugins/SkyLine.ini`. Keys set in `SKSE/Plugins/SkyLine_Custom.ini` will override it.
 
@@ -26,6 +31,7 @@ Settings are in `SKSE/Plugins/SkyLine.ini`. Keys set in `SKSE/Plugins/SkyLine_Cu
 | `bLoadingScreens` | 1 also shows the bar on in-game loading screens (test feature) |
 | `iLingerSeconds` | for how many seconds to keep the overlay after the game is loaded |
 | `bLog` | enable/disable log |
+| `bVerboseLog` | enable per-file logging and call-stack attribution for troubleshooting (off by default) |
 
 The last start's timings and the splash position are kept in `SKSE/Plugins/SkyLine.yaml`
 
@@ -34,9 +40,9 @@ The last start's timings and the splash position are kept in `SKSE/Plugins/SkyLi
 - [Address Library for SKSE Plugins](https://www.nexusmods.com/skyrimspecialedition/mods/32444)
 
 ## Building
-You need CMake ≥ 3.21, a C++23 MSVC or clang-cl toolchain, and vcpkg with CommonLibSSE-NG and `spdlog`. Build with
-the static CRT (triplet `x64-windows-static`, or `x64-windows-static-clangcl` for clang-cl), so the DLL doesn't depend
-on VC++ runtime.
+The STB build requires CMake ≥ 3.21, MSVC with C++23, and vcpkg. CMake fetches
+the same pinned CommonLibSSE revision as STB itself. Build for the static CRT,
+using the `x64-windows-static` triplet.
 ```
 cmake -S plugin -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static
 cmake --build build --config Release
