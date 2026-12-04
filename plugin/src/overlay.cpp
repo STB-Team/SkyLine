@@ -5,6 +5,7 @@
 #include "sampler.h"
 #include "startup_estimate.h"
 #include "shader_log.h"
+#include "shader_capture.h"
 #include "startup_art.h"
 #include "state.h"
 
@@ -43,6 +44,11 @@ namespace
 	CoverPanel::Geometry coverLayout;
 	CoverPanel::Renderer coverPanel;
 	bool              nativeShaderArea = false;
+	Startup::ShaderCapture shaderCapture;
+	enum class ShaderView { Inactive, Capture, Aperture };
+	ShaderView shaderView = ShaderView::Inactive;
+	double shaderFrameAt = 0, shaderPollAt = 0;
+	bool shaderCardLogged = false;
 	bool              coverLogged = false;
 	RECT              gameRect{};
 	HFONT             headFont = nullptr;
@@ -1004,13 +1010,24 @@ namespace
 			BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, r.left, r.top, SRCCOPY);
 			SelectObject(mem, old);
 			DeleteDC(mem);
+			shaderCapture.Draw(dc);
 			coverPanel.Draw(dc, coverLayout, settings, head, detail, Progress(false));
 		}
 		EndPaint(gameCover, &ps);
 	}
 
+	void StopShaderCapture()
+	{
+		const auto bounds = shaderCapture.Bounds();
+		shaderCapture.Stop();
+		shaderView = ShaderView::Inactive;
+		shaderCardLogged = false;
+		if (gameCover && !IsRectEmpty(&bounds)) InvalidateRect(gameCover, &bounds, FALSE);
+	}
+
 	void DestroyCover()
 	{
+		StopShaderCapture();
 		if (gameCover) {
 			DestroyWindow(gameCover);
 			gameCover = nullptr;
@@ -1026,8 +1043,7 @@ namespace
 		nativeShaderArea = false;
 	}
 
-	// CS рисует ImGui прямо в кадр Skyrim, а не в отдельное HWND. Открываем только его область,
-	// не отключая фоновую заставку и не вмешиваясь в цепочку HDR/DLSS/Present.
+	// Запасной путь для систем без Windows Graphics Capture: показываем нативную область напрямую.
 	bool UpdateShaderArea(SIZE size, bool show)
 	{
 		HRGN region = nullptr;
@@ -1053,10 +1069,47 @@ namespace
 		return true;
 	}
 
+	bool UpdateShaderArt(SIZE size, bool show)
+	{
+		if (!show) {
+			if (shaderView != ShaderView::Inactive) StopShaderCapture();
+			return false;
+		}
+		const double now = Status::Uptime();
+		if (shaderView == ShaderView::Inactive) {
+			shaderFrameAt = shaderPollAt = now;
+			shaderView = shaderCapture.Start(game) ? ShaderView::Capture : ShaderView::Aperture;
+			logger::info("[{:6.1f} s] Native CS status: {}", now,
+				shaderView == ShaderView::Capture ? "capturing game window" : "capture unavailable, using native area");
+		}
+		if (shaderView == ShaderView::Capture && now >= shaderPollAt) {
+			shaderPollAt = now + 0.2;  // Текст и прогресс CS обновляются медленно; не копируем каждый кадр.
+			const auto previous = shaderCapture.Bounds();
+			const auto result = shaderCapture.Poll(size);
+			if (result == Startup::ShaderCapture::Result::Updated) {
+				const auto bounds = shaderCapture.Bounds();
+				if (!EqualRect(&previous, &bounds)) InvalidateRect(gameCover, &previous, FALSE);
+				InvalidateRect(gameCover, &bounds, FALSE);
+			}
+			if (shaderCapture.Visible() && !shaderCardLogged) {
+				shaderCardLogged = true;
+				logger::info("[{:6.1f} s] Native CS card composited over startup art", now);
+			}
+			if (result == Startup::ShaderCapture::Result::Failed ||
+				(!shaderCardLogged && shaderStartup.Waiting() && now - shaderFrameAt > 8.0)) {
+				StopShaderCapture();
+				shaderView = ShaderView::Aperture;
+				logger::warn("[{:6.1f} s] Native CS capture did not produce a card, using native area", now);
+			}
+		}
+		return shaderView == ShaderView::Aperture;
+	}
+
 	bool UpdateCover(bool a_changed)
 	{
 		if (!IsWindow(gameCover)) return false;
 		if (IsIconic(game) || !IsWindowVisible(game)) {
+			if (shaderView != ShaderView::Inactive) StopShaderCapture();
 			ShowWindow(gameCover, SW_HIDE);
 			return true;
 		}
@@ -1073,7 +1126,8 @@ namespace
 		const bool layout = !EqualRect(&nextLayout.bounds, &coverLayout.bounds);
 		const auto previous = coverLayout.bounds;
 		coverLayout = nextLayout;
-		const bool reveal = shaderStartup.ShowNative(Status::dataLoaded, Status::mainMenu);
+		const bool reveal = UpdateShaderArt({ rc.right - rc.left, rc.bottom - rc.top },
+			shaderStartup.ShowNative(Status::dataLoaded, Status::mainMenu));
 		const bool regionChanged = reveal != nativeShaderArea || (reveal &&
 			(rc.right - rc.left != coverRect.right - coverRect.left || rc.bottom - rc.top != coverRect.bottom - coverRect.top));
 		if (regionChanged && !UpdateShaderArea({ rc.right - rc.left, rc.bottom - rc.top }, reveal)) {
