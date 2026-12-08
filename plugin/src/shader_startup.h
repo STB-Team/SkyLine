@@ -7,6 +7,8 @@
 
 namespace Startup
 {
+	enum class NativeStage { Inactive, Compiling, Waiting, Water };
+
 	// CS 2.0.x пишет статистику долгих задач в INFO; это не непрерывный счётчик.
 	// Disk cache info пишется после ожидания основной очереди, до DataLoaded остальных features.
 	struct ShaderStartup
@@ -54,11 +56,13 @@ namespace Startup
 		[[nodiscard]] bool Waiting() const { return pause.has_value(); }
 		[[nodiscard]] bool HadCompilation() const { return observed; }
 		[[nodiscard]] double Elapsed(double now) const { return (pause ? *pause : now) - excluded; }
-		[[nodiscard]] bool ShowNative(bool dataLoaded, bool mainMenu) const
+		[[nodiscard]] NativeStage CoverStage(bool dataLoaded, bool mainMenu) const
 		{
-			// После сохранения cache info счётчик slow-task уже не отражает текущую очередь.
-			// Не оставляем отверстие в заставке на время остальных DataLoaded-обработчиков.
-			return !dataLoaded && !mainMenu && (Waiting() || (!cacheWritten && remaining.value_or(0) > 0) || waterBuilding);
+			// Геометрия окна меняется при появлении подсказки ESC и при генерации воды.
+			if (dataLoaded || mainMenu) return NativeStage::Inactive;
+			if (Waiting()) return NativeStage::Waiting;
+			if (!cacheWritten && remaining.value_or(0) > 0) return NativeStage::Compiling;
+			return waterBuilding ? NativeStage::Water : NativeStage::Inactive;
 		}
 
 	private:

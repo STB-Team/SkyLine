@@ -21,6 +21,9 @@ namespace Startup
 		void Draw(HDC dc) const;
 		RECT Bounds() const;
 		bool Visible() const;
+		// Владение возвращённым HRGN передаётся вызывающему коду.
+		HRGN CopyLastCardRegion() const;
+		void ForgetCardRegion();
 	private:
 		struct Impl;
 		std::unique_ptr<Impl> impl;
