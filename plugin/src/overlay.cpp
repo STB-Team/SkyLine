@@ -46,7 +46,7 @@ namespace
 	CoverPanel::Renderer coverPanel;
 	bool              nativeShaderArea = false;
 	Startup::ShaderCapture shaderCapture;
-	enum class ShaderView { Inactive, Capture, Aperture };
+	enum class ShaderView { Inactive, Capture, Aperture, Deferred };
 	ShaderView shaderView = ShaderView::Inactive;
 	Startup::NativeStage shaderViewStage = Startup::NativeStage::Inactive;
 	HRGN shaderAperture = nullptr;
@@ -1093,13 +1093,17 @@ namespace
 			shaderViewStage = stage;
 		}
 		if (stage == Startup::NativeStage::Inactive) return false;
+		const bool allowUnmeasured = stage != Startup::NativeStage::Compiling;
 		if (shaderView == ShaderView::Inactive) {
 			shaderClientSize = size;
 			shaderCardWatch = { now };
 			shaderPollAt = now;
-			shaderView = shaderCapture.Start(game) ? ShaderView::Capture : ShaderView::Aperture;
+			shaderView = shaderCapture.Start(game) ? ShaderView::Capture :
+				allowUnmeasured ? ShaderView::Aperture : ShaderView::Deferred;
 			logger::info("[{:6.1f} s] Native CS status: {}", now,
-				shaderView == ShaderView::Capture ? "capturing game window" : "capture unavailable, using native area");
+				shaderView == ShaderView::Capture ? "capturing game window" :
+				shaderView == ShaderView::Aperture ? "capture unavailable, using native area" :
+				"capture unavailable before blocking wait, deferring unmeasured area");
 			if (shaderView == ShaderView::Aperture) {
 				shaderApertureDirty = true;
 			}
@@ -1118,13 +1122,21 @@ namespace
 			if (shaderCardWatch.Observe(now, freshCard)) {
 				logger::info("[{:6.1f} s] Native CS card composited over startup art", now);
 			}
-			if (result == Startup::ShaderCapture::Result::Failed || shaderCardWatch.Expired(now)) {
+			const bool failed = result == Startup::ShaderCapture::Result::Failed;
+			const bool reveal = shaderCardWatch.ShouldReveal(now, failed, allowUnmeasured);
+			if (failed || reveal) {
+				// Сохраняем последнюю успешную маску до уничтожения захвата.
+				const auto measured = reveal ? shaderCapture.CopyLastCardRegion() : nullptr;
+				if (!measured && !allowUnmeasured) {
+					StopShaderCapture();
+					shaderView = ShaderView::Deferred;
+					logger::info("[{:6.1f} s] Native CS capture unavailable before blocking wait, deferring unmeasured area", now);
+					return false;
+				}
 				logger::warn("[{:6.1f} s] Native CS capture {} ({}), revealing native area",
 					now, shaderCardWatch.seen ? "lost the card" : "never acquired the card",
-					result == Startup::ShaderCapture::Result::Failed ? "capture failed" :
+					failed ? "capture failed" :
 					result == Startup::ShaderCapture::Result::NoFrame ? "no fresh frame" : "card not recognized");
-				// Сохраняем последнюю успешную маску до уничтожения захвата.
-				const auto measured = shaderCapture.CopyLastCardRegion();
 				StopShaderCapture();
 				shaderAperture = measured;
 				shaderApertureDirty = true;

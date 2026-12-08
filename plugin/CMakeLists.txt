@@ -1,6 +1,6 @@
 # SkyLine for STB, Skyrim SE 1.5.97, with the same CommonLibSSE revision as STB.
 cmake_minimum_required(VERSION 3.21)
-project(SkyLine VERSION 1.5.9 LANGUAGES CXX)
+project(SkyLine VERSION 1.5.10 LANGUAGES CXX)
 configure_file(cmake/Version.h.in ${CMAKE_CURRENT_BINARY_DIR}/include/Version.h @ONLY)
 set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
 find_package(spdlog CONFIG REQUIRED)

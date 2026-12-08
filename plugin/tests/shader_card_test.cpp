@@ -9,16 +9,29 @@ namespace
 {
 	void TestCaptureWatch()
 	{
+		// Реальный запуск: очередь уже компилируется, но игра еще не отдала кадр.
+		Startup::ShaderCardWatch early{ 36.6 };
+		assert(!early.Observe(37.7, false));
+		assert(!early.ShouldReveal(37.7, false, false));
+		assert(!early.ShouldReveal(37.7, true, false));
+		assert(!early.ShouldReveal(39.3, false, false));
+		// После начала блокирующего ожидания даем захвату получить карточку.
+		Startup::ShaderCardWatch waiting{ 39.3 };
+		assert(!waiting.ShouldReveal(39.5, false, true));
+		assert(waiting.Observe(39.5, true));
+		assert(!waiting.ShouldReveal(40.0, false, true));
+		// Если захват действительно не работает во время ожидания, резервный путь остается.
 		Startup::ShaderCardWatch missing{ 20.0 };
-		assert(!missing.Observe(20.5, false) && !missing.Expired(20.5));
-		assert(!missing.Observe(21.0, false) && missing.Expired(21.0) && !missing.seen);
+		assert(!missing.Observe(20.5, false) && !missing.ShouldReveal(20.5, false, true));
+		assert(!missing.Observe(21.0, false) && missing.ShouldReveal(21.0, false, true) && !missing.seen);
+		assert(missing.ShouldReveal(20.1, true, true));
 
 		Startup::ShaderCardWatch lost{ 30.0 };
 		assert(lost.Observe(30.25, true));
-		assert(!lost.Observe(35.0, true) && !lost.Expired(35.0));
-		assert(!lost.Observe(35.5, false) && !lost.Expired(35.5));
-		assert(!lost.Observe(35.75, true) && !lost.Expired(36.0));
-		assert(!lost.Observe(36.75, false) && lost.Expired(36.75) && lost.seen);
+		assert(!lost.Observe(35.0, true) && !lost.ShouldReveal(35.0, false, false));
+		assert(!lost.Observe(35.5, false) && !lost.ShouldReveal(35.5, false, false));
+		assert(!lost.Observe(35.75, true) && !lost.ShouldReveal(36.0, false, false));
+		assert(!lost.Observe(36.75, false) && lost.ShouldReveal(36.75, false, false) && lost.seen);
 	}
 
 	void TestMask()

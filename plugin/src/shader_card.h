@@ -22,7 +22,12 @@ namespace Startup
 			return first;
 		}
 
-		[[nodiscard]] bool Expired(double now) const { return now - lastVisibleAt >= 1.0; }
+		[[nodiscard]] bool ShouldReveal(double now, bool captureFailed, bool allowUnmeasured) const
+		{
+			// До блокирующего ожидания может не быть ни одного кадра игры.
+			// Открываем область раньше только при наличии измеренного контура.
+			return (seen || allowUnmeasured) && (captureFailed || now - lastVisibleAt >= 1.0);
+		}
 	};
 
 	struct CardMaskResult { bool blackBackdrop, changed, visible; };
