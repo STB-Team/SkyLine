@@ -22,7 +22,9 @@ subdued timing above the progress track, current stage and file details below.
 For Community Shaders 2.0.x, the startup cover composites the native shader
 status cards from the game window over the artwork using Windows Graphics
 Capture. Only the card area is read back and no frames are saved to disk.
-If window capture is unavailable, the native status area is revealed directly.
+If window capture cannot recognize a fresh status card for one second
+(including after a successful capture), the native status area is revealed
+directly until the compilation or water-cache stage ends.
 Blocking shader waits pause the ordinary startup clock, and cold compilation
 runs do not replace ETA history.
 

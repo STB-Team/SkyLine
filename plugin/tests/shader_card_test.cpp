@@ -7,6 +7,20 @@
 
 namespace
 {
+	void TestCaptureWatch()
+	{
+		Startup::ShaderCardWatch missing{ 20.0 };
+		assert(!missing.Observe(20.5, false) && !missing.Expired(20.5));
+		assert(!missing.Observe(21.0, false) && missing.Expired(21.0) && !missing.seen);
+
+		Startup::ShaderCardWatch lost{ 30.0 };
+		assert(lost.Observe(30.25, true));
+		assert(!lost.Observe(35.0, true) && !lost.Expired(35.0));
+		assert(!lost.Observe(35.5, false) && !lost.Expired(35.5));
+		assert(!lost.Observe(35.75, true) && !lost.Expired(36.0));
+		assert(!lost.Observe(36.75, false) && lost.Expired(36.75) && lost.seen);
+	}
+
 	void TestMask()
 	{
 		constexpr int w = 720, h = 300, stride = 736;
@@ -44,6 +58,7 @@ namespace
 int main(int argc, char** argv)
 {
 	TestMask();
+	TestCaptureWatch();
 	if (argc == 5) {
 		const int w = std::stoi(argv[1]), h = std::stoi(argv[2]);
 		std::vector<std::uint32_t> src(std::size_t(w) * h), out(src.size());

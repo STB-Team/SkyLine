@@ -55,12 +55,15 @@ int main()
 	cold.Observe("Saved disk cache info (plugin version: 2-0-3-0)");
 	assert(!cold.Update(323, true, true, 272));
 	assert(cold.Elapsed(323) == 51 && cold.HadCompilation());
+	assert(!cold.ShowNative(false, false));
+	cold.Observe("[Unified Water] Load order or plugin version changed, regenerating flowmap and caches");
 	assert(cold.ShowNative(false, false));
 	cold.Observe("[Unified Water] [Cache] Starting async disk cache build for 42 WorldSpaces on 8 threads");
 	cold.Observe("[ShaderTiming] Very slow 9229ms | queue_wait=299944ms | remaining=0 | defines=6");
 	assert(!cold.Update(331, true, true, 280) && cold.Elapsed(331) == 59);
 	assert(cold.ShowNative(false, false));
 	cold.Observe("[Unified Water] [Cache] Disk caches generated in 26529 ms  (42 / 42 complete - 0 failed)");
+	assert(!cold.ShowNative(false, false));
 	assert(!cold.Update(360, false, false, 0));
 	assert(!cold.ShowNative(true, false));
 	assert(cold.Elapsed(361) == 89 && !cold.ShowNative(true, true));

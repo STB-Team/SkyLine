@@ -6,6 +6,7 @@
 #include "startup_estimate.h"
 #include "shader_log.h"
 #include "shader_capture.h"
+#include "shader_card.h"
 #include "startup_art.h"
 #include "state.h"
 
@@ -47,8 +48,8 @@ namespace
 	Startup::ShaderCapture shaderCapture;
 	enum class ShaderView { Inactive, Capture, Aperture };
 	ShaderView shaderView = ShaderView::Inactive;
-	double shaderFrameAt = 0, shaderPollAt = 0;
-	bool shaderCardLogged = false;
+	double shaderPollAt = 0;
+	Startup::ShaderCardWatch shaderCardWatch{};
 	bool              coverLogged = false;
 	RECT              gameRect{};
 	HFONT             headFont = nullptr;
@@ -1021,7 +1022,6 @@ namespace
 		const auto bounds = shaderCapture.Bounds();
 		shaderCapture.Stop();
 		shaderView = ShaderView::Inactive;
-		shaderCardLogged = false;
 		if (gameCover && !IsRectEmpty(&bounds)) InvalidateRect(gameCover, &bounds, FALSE);
 	}
 
@@ -1077,7 +1077,8 @@ namespace
 		}
 		const double now = Status::Uptime();
 		if (shaderView == ShaderView::Inactive) {
-			shaderFrameAt = shaderPollAt = now;
+			shaderCardWatch = { now };
+			shaderPollAt = now;
 			shaderView = shaderCapture.Start(game) ? ShaderView::Capture : ShaderView::Aperture;
 			logger::info("[{:6.1f} s] Native CS status: {}", now,
 				shaderView == ShaderView::Capture ? "capturing game window" : "capture unavailable, using native area");
@@ -1091,15 +1092,18 @@ namespace
 				if (!EqualRect(&previous, &bounds)) InvalidateRect(gameCover, &previous, FALSE);
 				InvalidateRect(gameCover, &bounds, FALSE);
 			}
-			if (shaderCapture.Visible() && !shaderCardLogged) {
-				shaderCardLogged = true;
+			const bool freshCard = result != Startup::ShaderCapture::Result::NoFrame &&
+				result != Startup::ShaderCapture::Result::Failed && shaderCapture.Visible();
+			if (shaderCardWatch.Observe(now, freshCard)) {
 				logger::info("[{:6.1f} s] Native CS card composited over startup art", now);
 			}
-			if (result == Startup::ShaderCapture::Result::Failed ||
-				(!shaderCardLogged && shaderStartup.Waiting() && now - shaderFrameAt > 8.0)) {
+			if (result == Startup::ShaderCapture::Result::Failed || shaderCardWatch.Expired(now)) {
+				logger::warn("[{:6.1f} s] Native CS capture {} ({}), revealing native area",
+					now, shaderCardWatch.seen ? "lost the card" : "never acquired the card",
+					result == Startup::ShaderCapture::Result::Failed ? "capture failed" :
+					result == Startup::ShaderCapture::Result::NoFrame ? "no fresh frame" : "card not recognized");
 				StopShaderCapture();
 				shaderView = ShaderView::Aperture;
-				logger::warn("[{:6.1f} s] Native CS capture did not produce a card, using native area", now);
 			}
 		}
 		return shaderView == ShaderView::Aperture;
@@ -1131,8 +1135,8 @@ namespace
 		const bool regionChanged = reveal != nativeShaderArea || (reveal &&
 			(rc.right - rc.left != coverRect.right - coverRect.left || rc.bottom - rc.top != coverRect.bottom - coverRect.top));
 		if (regionChanged && !UpdateShaderArea({ rc.right - rc.left, rc.bottom - rc.top }, reveal)) {
-			static bool logged = false;
-			if (!std::exchange(logged, true)) logger::warn("Could not reveal native Community Shaders overlay");
+			logger::warn("Could not update native Community Shaders area; removing startup cover");
+			return false;
 		}
 		if (moved || !IsWindowVisible(gameCover)) {
 			coverRect = rc;

@@ -5,6 +5,25 @@
 
 namespace Startup
 {
+	// Свежий распознанный кадр продлевает захват. Отсутствие карточки после
+	// первого успешного кадра тоже должно переключать заставку на нативную область.
+	struct ShaderCardWatch
+	{
+		double lastVisibleAt;
+		bool seen = false;
+
+		bool Observe(double now, bool freshCard)
+		{
+			if (!freshCard) return false;
+			lastVisibleAt = now;
+			const bool first = !seen;
+			seen = true;
+			return first;
+		}
+
+		[[nodiscard]] bool Expired(double now) const { return now - lastVisibleAt >= 1.0; }
+	};
+
 	struct CardMaskResult { bool blackBackdrop, changed, visible; };
 
 	// У карточки CS почти чёрный внешний фон; сама карточка имеет непрозрачную тёмную подложку.
