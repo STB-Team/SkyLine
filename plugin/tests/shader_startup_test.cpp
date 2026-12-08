@@ -3,6 +3,7 @@
 #include <cassert>
 
 using Startup::ShaderStartup;
+using Startup::NativeStage;
 
 void TestLiveLog()
 {
@@ -42,28 +43,31 @@ int main()
 	assert(!warm.Update(33, true, true, 5));
 	warm.Observe("Saved disk cache info (plugin version: 2-0-3-0)");
 	assert(!warm.Update(36, true, true, 8));
-	assert(!warm.HadCompilation() && warm.Elapsed(38) == 38 && !warm.ShowNative(false, false));
+	assert(!warm.HadCompilation() && warm.Elapsed(38) == 38 && warm.CoverStage(false, false) == NativeStage::Inactive);
 
 	// Реальный холодный запуск: компиляция идёт параллельно, затем блокирует kDataLoaded.
 	ShaderStartup cold;
 	cold.Observe("Disk cache outdated: plugin version changed");
 	cold.Observe("[ShaderTiming] Very slow 18850ms | queue_wait=256ms | remaining=3163 | defines=8");
 	assert(!cold.Update(25, false, false, 0));
-	assert(cold.Elapsed(25) == 25 && cold.ShowNative(false, false));
+	assert(cold.Elapsed(25) == 25 && cold.CoverStage(false, false) == NativeStage::Compiling);
 	assert(cold.Update(51, true, true, 0));
-	assert(cold.Elapsed(347) == 51 && cold.Waiting());
+	assert(cold.Elapsed(347) == 51 && cold.Waiting() && cold.CoverStage(false, false) == NativeStage::Waiting);
 	cold.Observe("Saved disk cache info (plugin version: 2-0-3-0)");
 	assert(!cold.Update(323, true, true, 272));
 	assert(cold.Elapsed(323) == 51 && cold.HadCompilation());
-	assert(cold.ShowNative(false, false));
+	assert(cold.CoverStage(false, false) == NativeStage::Inactive);
+	cold.Observe("[Unified Water] Load order or plugin version changed, regenerating flowmap and caches");
+	assert(cold.CoverStage(false, false) == NativeStage::Water);
 	cold.Observe("[Unified Water] [Cache] Starting async disk cache build for 42 WorldSpaces on 8 threads");
 	cold.Observe("[ShaderTiming] Very slow 9229ms | queue_wait=299944ms | remaining=0 | defines=6");
 	assert(!cold.Update(331, true, true, 280) && cold.Elapsed(331) == 59);
-	assert(cold.ShowNative(false, false));
+	assert(cold.CoverStage(false, false) == NativeStage::Water);
 	cold.Observe("[Unified Water] [Cache] Disk caches generated in 26529 ms  (42 / 42 complete - 0 failed)");
+	assert(cold.CoverStage(false, false) == NativeStage::Inactive);
 	assert(!cold.Update(360, false, false, 0));
-	assert(!cold.ShowNative(true, false));
-	assert(cold.Elapsed(361) == 89 && !cold.ShowNative(true, true));
+	assert(cold.CoverStage(true, false) == NativeStage::Inactive);
+	assert(cold.Elapsed(361) == 89 && cold.CoverStage(true, true) == NativeStage::Inactive);
 
 	// Инвалидация без slow-task строки: не путаем параллельную работу и короткий cache hit с блокирующей компиляцией.
 	ShaderStartup early;
@@ -83,7 +87,7 @@ int main()
 	assert(!zero.HadCompilation());
 	zero.Observe("[ShaderTiming] Very slow 8300ms | remaining=0 | defines=8");
 	assert(zero.HadCompilation() && !zero.Update(20, true, true, 5));
-	assert(zero.Elapsed(30) == 30 && !zero.ShowNative(true, false));
+	assert(zero.Elapsed(30) == 30 && zero.CoverStage(true, false) == NativeStage::Inactive);
 
 	const auto standard = Startup::NativeShaderArea(1920, 1080);
 	const auto wide = Startup::NativeShaderArea(3440, 1440);

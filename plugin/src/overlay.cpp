@@ -6,6 +6,7 @@
 #include "startup_estimate.h"
 #include "shader_log.h"
 #include "shader_capture.h"
+#include "shader_card.h"
 #include "startup_art.h"
 #include "state.h"
 
@@ -45,10 +46,14 @@ namespace
 	CoverPanel::Renderer coverPanel;
 	bool              nativeShaderArea = false;
 	Startup::ShaderCapture shaderCapture;
-	enum class ShaderView { Inactive, Capture, Aperture };
+	enum class ShaderView { Inactive, Capture, Aperture, Deferred };
 	ShaderView shaderView = ShaderView::Inactive;
-	double shaderFrameAt = 0, shaderPollAt = 0;
-	bool shaderCardLogged = false;
+	Startup::NativeStage shaderViewStage = Startup::NativeStage::Inactive;
+	HRGN shaderAperture = nullptr;
+	SIZE shaderClientSize{};
+	bool shaderApertureDirty = false;
+	double shaderPollAt = 0;
+	Startup::ShaderCardWatch shaderCardWatch{};
 	bool              coverLogged = false;
 	RECT              gameRect{};
 	HFONT             headFont = nullptr;
@@ -1021,7 +1026,8 @@ namespace
 		const auto bounds = shaderCapture.Bounds();
 		shaderCapture.Stop();
 		shaderView = ShaderView::Inactive;
-		shaderCardLogged = false;
+		if (shaderAperture) DeleteObject(shaderAperture);
+		shaderAperture = nullptr;
 		if (gameCover && !IsRectEmpty(&bounds)) InvalidateRect(gameCover, &bounds, FALSE);
 	}
 
@@ -1050,9 +1056,9 @@ namespace
 		if (show) {
 			const auto area = Startup::NativeShaderArea(size.cx, size.cy);
 			region = CreateRectRgn(0, 0, size.cx, size.cy);
-			const auto hole = CreateRectRgn(0, 0, area.width, area.height);
+			const auto hole = shaderAperture ? shaderAperture : CreateRectRgn(0, 0, area.width, area.height);
 			const bool ok = region && hole && CombineRgn(region, region, hole, RGN_DIFF) != ERROR;
-			if (hole) DeleteObject(hole);
+			if (hole && !shaderAperture) DeleteObject(hole);
 			if (!ok) {
 				if (region) DeleteObject(region);
 				return false;
@@ -1069,18 +1075,38 @@ namespace
 		return true;
 	}
 
-	bool UpdateShaderArt(SIZE size, bool show)
+	bool UpdateShaderArt(SIZE size, Startup::NativeStage stage)
 	{
-		if (!show) {
-			if (shaderView != ShaderView::Inactive) StopShaderCapture();
-			return false;
-		}
 		const double now = Status::Uptime();
+		if (shaderView != ShaderView::Inactive &&
+			(size.cx != shaderClientSize.cx || size.cy != shaderClientSize.cy)) {
+			StopShaderCapture();
+		}
+		if (stage != shaderViewStage) {
+			if (shaderView == ShaderView::Capture && stage != Startup::NativeStage::Inactive) {
+				// Новая стадия может менять размеры окна. Продолжаем захват без пересоздания D3D.
+				shaderCapture.ForgetCardRegion();
+				shaderCardWatch = { now };
+			} else {
+				StopShaderCapture();
+			}
+			shaderViewStage = stage;
+		}
+		if (stage == Startup::NativeStage::Inactive) return false;
+		const bool allowUnmeasured = stage != Startup::NativeStage::Compiling;
 		if (shaderView == ShaderView::Inactive) {
-			shaderFrameAt = shaderPollAt = now;
-			shaderView = shaderCapture.Start(game) ? ShaderView::Capture : ShaderView::Aperture;
+			shaderClientSize = size;
+			shaderCardWatch = { now };
+			shaderPollAt = now;
+			shaderView = shaderCapture.Start(game) ? ShaderView::Capture :
+				allowUnmeasured ? ShaderView::Aperture : ShaderView::Deferred;
 			logger::info("[{:6.1f} s] Native CS status: {}", now,
-				shaderView == ShaderView::Capture ? "capturing game window" : "capture unavailable, using native area");
+				shaderView == ShaderView::Capture ? "capturing game window" :
+				shaderView == ShaderView::Aperture ? "capture unavailable, using native area" :
+				"capture unavailable before blocking wait, deferring unmeasured area");
+			if (shaderView == ShaderView::Aperture) {
+				shaderApertureDirty = true;
+			}
 		}
 		if (shaderView == ShaderView::Capture && now >= shaderPollAt) {
 			shaderPollAt = now + 0.2;  // Текст и прогресс CS обновляются медленно; не копируем каждый кадр.
@@ -1091,15 +1117,37 @@ namespace
 				if (!EqualRect(&previous, &bounds)) InvalidateRect(gameCover, &previous, FALSE);
 				InvalidateRect(gameCover, &bounds, FALSE);
 			}
-			if (shaderCapture.Visible() && !shaderCardLogged) {
-				shaderCardLogged = true;
+			const bool freshCard = result != Startup::ShaderCapture::Result::NoFrame &&
+				result != Startup::ShaderCapture::Result::Failed && shaderCapture.Visible();
+			if (shaderCardWatch.Observe(now, freshCard)) {
 				logger::info("[{:6.1f} s] Native CS card composited over startup art", now);
 			}
-			if (result == Startup::ShaderCapture::Result::Failed ||
-				(!shaderCardLogged && shaderStartup.Waiting() && now - shaderFrameAt > 8.0)) {
+			const bool failed = result == Startup::ShaderCapture::Result::Failed;
+			const bool reveal = shaderCardWatch.ShouldReveal(now, failed, allowUnmeasured);
+			if (failed || reveal) {
+				// Сохраняем последнюю успешную маску до уничтожения захвата.
+				const auto measured = reveal ? shaderCapture.CopyLastCardRegion() : nullptr;
+				if (!measured && !allowUnmeasured) {
+					StopShaderCapture();
+					shaderView = ShaderView::Deferred;
+					logger::info("[{:6.1f} s] Native CS capture unavailable before blocking wait, deferring unmeasured area", now);
+					return false;
+				}
+				logger::warn("[{:6.1f} s] Native CS capture {} ({}), revealing native area",
+					now, shaderCardWatch.seen ? "lost the card" : "never acquired the card",
+					failed ? "capture failed" :
+					result == Startup::ShaderCapture::Result::NoFrame ? "no fresh frame" : "card not recognized");
 				StopShaderCapture();
+				shaderAperture = measured;
+				shaderApertureDirty = true;
+				RECT bounds{};
+				if (measured && GetRgnBox(measured, &bounds) != ERROR) {
+					logger::info("Native CS aperture: measured contour ({},{})-({},{})",
+						bounds.left, bounds.top, bounds.right, bounds.bottom);
+				} else {
+					logger::warn("Native CS aperture: no measured contour, using full status area");
+				}
 				shaderView = ShaderView::Aperture;
-				logger::warn("[{:6.1f} s] Native CS capture did not produce a card, using native area", now);
 			}
 		}
 		return shaderView == ShaderView::Aperture;
@@ -1127,13 +1175,14 @@ namespace
 		const auto previous = coverLayout.bounds;
 		coverLayout = nextLayout;
 		const bool reveal = UpdateShaderArt({ rc.right - rc.left, rc.bottom - rc.top },
-			shaderStartup.ShowNative(Status::dataLoaded, Status::mainMenu));
-		const bool regionChanged = reveal != nativeShaderArea || (reveal &&
-			(rc.right - rc.left != coverRect.right - coverRect.left || rc.bottom - rc.top != coverRect.bottom - coverRect.top));
+			shaderStartup.CoverStage(Status::dataLoaded, Status::mainMenu));
+		const bool regionChanged = reveal != nativeShaderArea || (reveal && (shaderApertureDirty ||
+			rc.right - rc.left != coverRect.right - coverRect.left || rc.bottom - rc.top != coverRect.bottom - coverRect.top));
 		if (regionChanged && !UpdateShaderArea({ rc.right - rc.left, rc.bottom - rc.top }, reveal)) {
-			static bool logged = false;
-			if (!std::exchange(logged, true)) logger::warn("Could not reveal native Community Shaders overlay");
+			logger::warn("Could not update native Community Shaders area; removing startup cover");
+			return false;
 		}
+		shaderApertureDirty = false;
 		if (moved || !IsWindowVisible(gameCover)) {
 			coverRect = rc;
 			if (!SetWindowPos(gameCover, nullptr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,

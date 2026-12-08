@@ -7,13 +7,16 @@
 
 namespace Startup
 {
+	enum class NativeStage { Inactive, Compiling, Waiting, Water };
+
 	// CS 2.0.x пишет статистику долгих задач в INFO; это не непрерывный счётчик.
 	// Disk cache info пишется после ожидания основной очереди, до DataLoaded остальных features.
 	struct ShaderStartup
 	{
 		void Observe(std::string_view line)
 		{
-			if (line.find("[Unified Water] [Cache] Starting async disk cache build") != line.npos) waterBuilding = true;
+			if (line.find("[Unified Water] Load order or plugin version changed, regenerating flowmap and caches") != line.npos ||
+				line.find("[Unified Water] [Cache] Starting async disk cache build") != line.npos) waterBuilding = true;
 			if (line.find("[Unified Water] [Cache] Disk caches generated") != line.npos) waterBuilding = false;
 			if (line.find("Disk cache outdated:") != line.npos || line.find("Deleted disk cache") != line.npos) {
 				invalidated = true;
@@ -53,10 +56,13 @@ namespace Startup
 		[[nodiscard]] bool Waiting() const { return pause.has_value(); }
 		[[nodiscard]] bool HadCompilation() const { return observed; }
 		[[nodiscard]] double Elapsed(double now) const { return (pause ? *pause : now) - excluded; }
-		[[nodiscard]] bool ShowNative(bool dataLoaded, bool mainMenu) const
+		[[nodiscard]] NativeStage CoverStage(bool dataLoaded, bool mainMenu) const
 		{
-			// До конца kDataLoaded оставляем также штатный индикатор генерации водного кэша.
-			return Waiting() || (!mainMenu && (remaining.value_or(0) > 0 || waterBuilding || (observed && cacheWritten && !dataLoaded)));
+			// Геометрия окна меняется при появлении подсказки ESC и при генерации воды.
+			if (dataLoaded || mainMenu) return NativeStage::Inactive;
+			if (Waiting()) return NativeStage::Waiting;
+			if (!cacheWritten && remaining.value_or(0) > 0) return NativeStage::Compiling;
+			return waterBuilding ? NativeStage::Water : NativeStage::Inactive;
 		}
 
 	private:

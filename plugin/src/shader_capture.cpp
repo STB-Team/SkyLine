@@ -34,6 +34,7 @@ namespace Startup
 		std::uint32_t* pixels{};
 		int width{}, height{};
 		bool visible{};
+		CardShapeHistory shape;
 
 		~Impl()
 		{
@@ -69,6 +70,7 @@ namespace Startup
 			width = w;
 			height = h;
 			visible = false;
+			shape.Reset(h);
 			return true;
 		}
 	};
@@ -158,7 +160,7 @@ namespace Startup
 			s.context->CopySubresourceRegion(s.staging.get(), 0, 0, 0, 0, source.get(), 0, &box);
 			D3D11_MAPPED_SUBRESOURCE mapped{};
 			check_hresult(s.context->Map(s.staging.get(), 0, D3D11_MAP_READ, 0, &mapped));
-			const auto mask = MaskShaderCard(static_cast<const std::uint32_t*>(mapped.pData), mapped.RowPitch / sizeof(std::uint32_t),
+			const auto mask = s.shape.Observe(static_cast<const std::uint32_t*>(mapped.pData), mapped.RowPitch / sizeof(std::uint32_t),
 				s.pixels, s.width, s.height);
 			s.context->Unmap(s.staging.get(), 0);
 			s.visible = mask.visible;
@@ -182,4 +184,26 @@ namespace Startup
 
 	RECT ShaderCapture::Bounds() const { return impl ? RECT{ 0, 0, impl->width, impl->height } : RECT{}; }
 	bool ShaderCapture::Visible() const { return impl && impl->visible; }
+
+	void ShaderCapture::ForgetCardRegion()
+	{
+		if (impl) impl->shape.Forget();
+	}
+
+	HRGN ShaderCapture::CopyLastCardRegion() const
+	{
+		if (!impl || impl->shape.Last().empty()) return nullptr;
+		const auto region = CreateRectRgn(0, 0, 0, 0);
+		if (!region) return nullptr;
+		for (const auto& strip : impl->shape.Last()) {
+			const auto part = CreateRectRgn(strip.left, strip.top, strip.right, strip.bottom);
+			const bool ok = part && CombineRgn(region, region, part, RGN_OR) != ERROR;
+			if (part) DeleteObject(part);
+			if (!ok) {
+				DeleteObject(region);
+				return nullptr;
+			}
+		}
+		return region;
+	}
 }
