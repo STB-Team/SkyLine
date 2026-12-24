@@ -90,6 +90,7 @@ namespace Status
 	// Records a_at as the start of the kDataLoaded handlers once, a_where says how it was seen.
 	void DataLoadedSent(double a_at, std::string_view a_where);
 	inline std::atomic<bool>   mainMenu{ false };
+	inline std::atomic<bool>   startupDialog{ false };
 	inline std::atomic<bool>   done{ false };
 
 	// A start's times in seconds since process start, kept for the next one. Invalid parts are 0.

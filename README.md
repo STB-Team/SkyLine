@@ -14,6 +14,10 @@ With `bGameSplash=1`, a full-resolution image covers the windowed/borderless gam
 from window creation until the menu is ready, without waiting for DirectX.
 The cover belongs to the game window, does not take focus or intercept input,
 and is removed before the normal menu is shown. Exclusive fullscreen is not supported.
+A Skyrim message box or Windows dialog dismisses the startup overlay for the
+rest of that launch. Once game data is loaded and MainMenu opens, SkyLine waits
+at most 10 seconds for STB. The overall limit remains 180 seconds after data
+loading. Neither a dialog nor a timeout waits for `iLingerSeconds`.
 The cover can load the actual STB main-menu DDS artwork from the virtual Data
 directory, switching to the wide artwork for the same 21:9 aspect range as STB.
 It preserves proportions by cropping from the center.
