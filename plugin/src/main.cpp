@@ -403,6 +403,9 @@ namespace
 		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event,
 			RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
 		{
+			if (a_event && a_event->opening && a_event->menuName == RE::MessageBoxMenu::MENU_NAME) {
+				Status::startupDialog = true;
+			}
 			if (a_event && a_event->opening && !Status::mainMenu &&
 				a_event->menuName == RE::MainMenu::MENU_NAME) {
 				logger::info("[{:6.1f} s] {} opened", Status::Uptime(), a_event->menuName.c_str());
@@ -422,6 +425,9 @@ namespace
 		if (const auto ui = RE::UI::GetSingleton(); ui && !menuSinkAdded) {
 			ui->AddEventSink<RE::MenuOpenCloseEvent>(&menuSink);
 			menuSinkAdded = true;
+			if (ui->IsMenuOpen(RE::MessageBoxMenu::MENU_NAME)) {
+				Status::startupDialog = true;
+			}
 			if (ui->IsMenuOpen(RE::MainMenu::MENU_NAME)) {
 				Status::mainMenu = true;
 			}

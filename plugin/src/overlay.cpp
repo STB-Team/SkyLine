@@ -4,6 +4,7 @@
 #include "loadscreen.h"
 #include "sampler.h"
 #include "startup_estimate.h"
+#include "startup_exit.h"
 #include "shader_log.h"
 #include "shader_capture.h"
 #include "shader_card.h"
@@ -64,7 +65,7 @@ namespace
 	std::wstring      detail;
 	bool              closing = false;
 	bool              startupTimedOut = false;
-	bool              waitingForStbMenu = false;
+	Startup::MenuWait menuWait;
 	double            readyAt = 0;
 	double            windowAt = 0;  // when the game window appeared, the splash bar ends there and the game bar starts
 	Startup::ShaderStartup shaderStartup;
@@ -243,7 +244,7 @@ namespace
 		std::string d = std::format("{:.0f} с", normalTime);
 		if (closing) {
 			if (startupTimedOut) {
-				head = waitingForStbMenu ? L"Истекло время ожидания меню STB" : L"Истекло время ожидания главного меню";
+				head = menuWait.since >= 0 ? L"Истекло время ожидания меню STB" : L"Истекло время ожидания главного меню";
 			} else {
 				head = Wide(std::format("Запуск завершён за {:.1f} с", normalTime));
 			}
@@ -330,7 +331,7 @@ namespace
 		} else if (!Status::mainMenu) {
 			h = doing.empty() ? "Подготовка главного меню"s : "Подготовка главного меню: " + doing;
 		} else {
-			h = waitingForStbMenu ? "Ожидание готовности меню STB" : "Завершение запуска";
+			h = menuWait.since >= 0 ? "Ожидание готовности меню STB" : "Завершение запуска";
 		}
 
 		if (scanning && Status::last.files && files <= Status::last.files) {
@@ -1505,6 +1506,10 @@ namespace
 				if (pid != s.pid || a_hwnd == window || a_hwnd == splash || a_hwnd == gameCover || !IsWindowVisible(a_hwnd)) {
 					return TRUE;
 				}
+				if (Startup::IsDialog(a_hwnd)) {
+					Status::startupDialog = true;
+					return TRUE;
+				}
 				RECT r{};
 				GetClientRect(a_hwnd, &r);
 				const long area = (r.right - r.left) * (r.bottom - r.top);
@@ -1652,7 +1657,7 @@ namespace
 
 	void AttachGameWindow()
 	{
-		if (game || closing) return;
+		if (game || closing || Status::startupDialog) return;
 		static bool foreignLogged = false;
 		std::string foreign;
 		const auto g = FindGameWindow(splash || !foreignLogged ? &foreign : nullptr);
@@ -1664,7 +1669,7 @@ namespace
 			DestroySplash();
 			logger::info("[{:6.1f} s] Another splash is up ({}), splash closed", Status::Uptime(), foreign);
 		}
-		if (!g) return;
+		if (!g || Status::startupDialog) return;
 		game = g;
 		GetWindowRect(game, &gameRect);
 		logger::info("[{:6.1f} s] Game window found ({}x{})", Status::Uptime(), gameRect.right - gameRect.left,
@@ -1709,7 +1714,10 @@ namespace
 
 	void CALLBACK OnWindowShow(HWINEVENTHOOK, DWORD, HWND a_hwnd, LONG a_object, LONG a_child, DWORD, DWORD)
 	{
-		if (!game && a_hwnd && a_hwnd != splash && a_object == OBJID_WINDOW && a_child == CHILDID_SELF) {
+		if (!a_hwnd || a_object != OBJID_WINDOW || a_child != CHILDID_SELF) return;
+		if (Startup::IsDialog(a_hwnd)) {
+			Status::startupDialog = true;
+		} else if (!game) {
 			AttachGameWindow();
 		}
 	}
@@ -1719,6 +1727,16 @@ namespace
 		if (idle) {
 			LoadTick();
 			return;
+		}
+		// Решение окончательное: не накрываем диалог повторно и не ждём iLingerSeconds.
+		const bool dialog = Status::startupDialog || (game && IsWindow(game) && !IsWindowEnabled(game)) ||
+			(!showHook && Startup::ProcessDialog(GetForegroundWindow()));
+		if (dialog) {
+			closing = true;
+			Status::done = true;
+			shaderLog.Close();
+			logger::info("[{:6.1f} s] Startup overlay dismissed for dialog", Status::Uptime());
+			spdlog::default_logger()->flush();
 		}
 		static int ticks = 0;
 		++ticks;
@@ -1775,11 +1793,10 @@ namespace
 			const bool dataLoaded = Status::dataLoaded;
 			const bool gameReady = dataLoaded && Status::mainMenu;
 			const bool ready = gameReady && StbMenuReady();
-			if (gameReady && !ready && !waitingForStbMenu) {
-				waitingForStbMenu = true;
-				logger::info("[{:6.1f} s] Waiting for STB menu", Status::Uptime());
+			if (gameReady && !ready && menuWait.since < 0) {
+				logger::info("[{:6.1f} s] Waiting for STB menu", now);
 			}
-			const bool timeout = dataLoaded && Status::Uptime() - Status::dataLoadedAt >= 180.0;
+			const bool timeout = dataLoaded && !ready && menuWait.Expired(now, Status::dataLoadedAt, gameReady);
 			if (ready || timeout) {
 				closeFrom = Progress(false);
 				closing = true;
@@ -1795,11 +1812,11 @@ namespace
 				}
 				if (ready) {
 					logger::info("[{:6.1f} s] {} ({} plugins)", readyAt,
-						waitingForStbMenu ? "STB menu ready, startup finished" : "Main menu up, startup finished", plugins);
+						menuWait.since >= 0 ? "STB menu ready, startup finished" : "Main menu up, startup finished", plugins);
 				} else {
 					logger::warn("[{:6.1f} s] {} ({} plugins)", readyAt,
-						waitingForStbMenu ? "STB menu not ready 180 s after kDataLoaded, closing" :
-						                    "No main menu 180 s after kDataLoaded, closing", plugins);
+						gameReady ? "STB menu readiness timed out, closing" :
+						            "No main menu 180 s after kDataLoaded, closing", plugins);
 				}
 				std::ranges::sort(activities, {}, &Status::Activity::firstAt);
 				for (const auto& a : activities) {
@@ -1821,7 +1838,7 @@ namespace
 				shaderLog.Close();
 				spdlog::default_logger()->flush();
 			}
-		} else if (Status::Uptime() - readyAt > settings.lingerSeconds) {
+		} else if (dialog || startupTimedOut || Status::Uptime() - readyAt > settings.lingerSeconds) {
 			DestroyCover();
 			DestroySplash();
 			if (showHook) {
@@ -1982,6 +1999,7 @@ namespace
 		std::string otherSplash;
 		bool        showSplash = settings.splash && !FindGameWindow(&otherSplash);
 		// Another plugin's splash is already up, two splashes would cover each other.
+		if (Status::startupDialog) showSplash = false;
 		if (showSplash && !otherSplash.empty()) {
 			logger::info("[{:6.1f} s] Another splash is up ({}), no splash", Status::Uptime(), otherSplash);
 			showSplash = false;
